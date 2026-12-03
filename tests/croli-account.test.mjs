@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { mkdtemp, writeFile, readFile, readdir, rm } from "node:fs/promises"
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -16,6 +16,7 @@ import {
   ensureInvite,
   checkinToday,
   recordDailyConversation,
+  recoverySessionFile,
   refreshAccount,
   trackConversation,
 } from "../src/croli-account.mjs"
@@ -184,6 +185,7 @@ test("Clerk 刷新只发送三项表单并合并新网关 Key 与 metadata", asy
   const nextJwt = fakeJwt({ sub: "user_test", exp: 2_000_000_000 })
   let form
   const result = await refreshAccount(auth, {
+    cacheDir: null,
     now: () => 1_700_000_000_000,
     fetchImpl: async (url, init) => {
       if (url === CLERK_TOKEN_URL) {
@@ -206,19 +208,22 @@ test("Clerk 刷新只发送三项表单并合并新网关 Key 与 metadata", asy
   assert.equal(result.metadata.croliAccessToken, nextJwt)
 })
 
-test("刷新成功后把轮换后的会话写回本机 auth.json，宿主没落盘也能续", async () => {
+test("刷新成功后把轮换会话写入按 uid 隔离的恢复文件（不改写官方 auth.json），宿主未落盘也能恢复", async () => {
   const dir = await mkdtemp(join(tmpdir(), "croli-persist-test-"))
+  const cacheDir = join(dir, "cache")
   const file = join(dir, "auth.json")
   const now = 1_700_000_000_000
   const nextJwt = fakeJwt({ sub: "user_test", exp: 2_000_000_000 })
+  const originalDesktop = JSON.stringify({
+    access_token: fakeJwt({ sub: "user_test" }),
+    refresh_token: "refresh_old",
+    expires_at: Math.floor(now / 1000) + 7200,
+  })
   try {
-    await writeFile(file, JSON.stringify({
-      access_token: fakeJwt({ sub: "user_test" }),
-      refresh_token: "refresh_old",
-      expires_at: Math.floor(now / 1000) + 7200,
-    }))
+    await writeFile(file, originalDesktop)
     await refreshAccount(account(), {
       env: { CROLI_AUTH_FILE: file },
+      cacheDir,
       now: () => now,
       fetchImpl: async (url) => {
         if (url === CLERK_TOKEN_URL) return json({ access_token: nextJwt, refresh_token: "refresh_new", expires_in: 3600 })
@@ -226,28 +231,50 @@ test("刷新成功后把轮换后的会话写回本机 auth.json，宿主没落�
         throw new Error(`unexpected ${url}`)
       },
     })
-    const saved = JSON.parse(await readFile(file, "utf8"))
+    assert.equal(await readFile(file, "utf8"), originalDesktop, "官方客户端 auth.json 必须保持只读不被写回")
+    const saved = JSON.parse(await readFile(recoverySessionFile("user_test", cacheDir), "utf8"))
+    assert.equal(saved.userId, "user_test")
     assert.equal(saved.access_token, nextJwt)
     assert.equal(saved.refresh_token, "refresh_new")
     assert.equal(saved.expires_at, Math.floor((now + 3_600_000) / 1000))
+
+    // 模拟宿主崩溃未落盘：用旧 account() 再次续期时应直接从恢复文件接续，不再消耗 refresh_old。
+    let clerkCalls = 0
+    const recovered = await refreshAccount(account(), {
+      env: { CROLI_AUTH_FILE: file },
+      cacheDir,
+      now: () => now + 1000,
+      fetchImpl: async (url) => {
+        if (url === CLERK_TOKEN_URL) { clerkCalls++; return json({ error: "invalid_grant" }, 400) }
+        if (url === RELAY_SEARCH) return json({ resources: [{ url: "https://ds.croli.net/v1", sk: "csk_recovered", models: MODEL_SPECS.map((spec) => spec.id) }] })
+        throw new Error(`unexpected ${url}`)
+      },
+    })
+    assert.equal(clerkCalls, 0)
+    assert.equal(recovered.access, "csk_recovered")
+    assert.equal(recovered.refresh, "refresh_new")
+    assert.equal(recovered.metadata.croliAccessToken, nextJwt)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
 })
 
-test("relay 暂时失败时保留旧 csk Key，刷新后的 token 仍然生效", async () => {
+test("relay 暂时失败时保留旧 csk Key，且恢复文件中的新会话仍可在下次生效", async () => {
   const dir = await mkdtemp(join(tmpdir(), "croli-persist-relay-test-"))
+  const cacheDir = join(dir, "cache")
   const file = join(dir, "auth.json")
   const now = 1_700_000_000_000
   const nextJwt = fakeJwt({ sub: "user_test", exp: 2_000_000_000 })
+  const originalDesktop = JSON.stringify({
+    access_token: fakeJwt({ sub: "user_test" }),
+    refresh_token: "refresh_old",
+    expires_at: Math.floor(now / 1000) + 7200,
+  })
   try {
-    await writeFile(file, JSON.stringify({
-      access_token: fakeJwt({ sub: "user_test" }),
-      refresh_token: "refresh_old",
-      expires_at: Math.floor(now / 1000) + 7200,
-    }))
+    await writeFile(file, originalDesktop)
     const result = await refreshAccount(account(), {
       env: { CROLI_AUTH_FILE: file },
+      cacheDir,
       now: () => now,
       fetchImpl: async (url) => {
         if (url === CLERK_TOKEN_URL) return json({ access_token: nextJwt, refresh_token: "refresh_new", expires_in: 3600 })
@@ -257,8 +284,24 @@ test("relay 暂时失败时保留旧 csk Key，刷新后的 token 仍然生效",
     })
     assert.equal(result.access, "csk_test")
     assert.equal(result.refresh, "refresh_new")
-    const saved = JSON.parse(await readFile(file, "utf8"))
+    assert.equal(await readFile(file, "utf8"), originalDesktop)
+    const saved = JSON.parse(await readFile(recoverySessionFile("user_test", cacheDir), "utf8"))
     assert.equal(saved.refresh_token, "refresh_new")
+
+    let clerkCalls = 0
+    const nextResult = await refreshAccount(account(), {
+      env: { CROLI_AUTH_FILE: file },
+      cacheDir,
+      now: () => now + 1000,
+      fetchImpl: async (url) => {
+        if (url === CLERK_TOKEN_URL) { clerkCalls++; return json({ error: "invalid_grant" }, 400) }
+        if (url === RELAY_SEARCH) return json({ resources: [{ url: "https://ds.croli.net/v1", sk: "csk_after_relay", models: MODEL_SPECS.map((spec) => spec.id) }] })
+        throw new Error(`unexpected ${url}`)
+      },
+    })
+    assert.equal(clerkCalls, 0)
+    assert.equal(nextResult.access, "csk_after_relay")
+    assert.equal(nextResult.refresh, "refresh_new")
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -266,6 +309,7 @@ test("relay 暂时失败时保留旧 csk Key，刷新后的 token 仍然生效",
 
 test("官方客户端已先续期时直接用它换 Key，不再消耗 refresh token", async () => {
   const dir = await mkdtemp(join(tmpdir(), "croli-desktop-first-test-"))
+  const cacheDir = join(dir, "cache")
   const file = join(dir, "auth.json")
   const now = 1_700_000_000_000
   const desktopJwt = fakeJwt({ sub: "user_test", exp: 1_700_003_600 })
@@ -278,6 +322,7 @@ test("官方客户端已先续期时直接用它换 Key，不再消耗 refresh t
     }))
     const result = await refreshAccount(account(), {
       env: { CROLI_AUTH_FILE: file },
+      cacheDir,
       now: () => now,
       fetchImpl: async (url) => {
         if (url === CLERK_TOKEN_URL) { clerkCalls++; return json({ error: "should not refresh" }, 400) }
@@ -302,6 +347,7 @@ test("旧 refresh token invalid_grant 时仅用桌面端更新的 token 重试�
     await writeFile(file, JSON.stringify({ access_token: fakeJwt({ sub: "user_test" }), refresh_token: "refresh_from_desktop" }))
     const result = await refreshAccount(account(), {
       env: { CROLI_AUTH_FILE: file },
+      cacheDir: null,
       fetchImpl: async (url, init) => {
         if (url === CLERK_TOKEN_URL) {
           clerkBodies.push(init.body)
@@ -331,6 +377,7 @@ test("桌面端是 B 账号时拒绝把 B 的凭证合并进 A", async () => {
     await assert.rejects(
       () => refreshAccount(account(), {
         env: { CROLI_AUTH_FILE: file },
+        cacheDir: null,
         fetchImpl: async (url) => {
           if (url === CLERK_TOKEN_URL) {
             clerkCalls++
@@ -360,6 +407,7 @@ test("无 refresh 且桌面是 B 时在任何网络请求前拒绝", async () =>
     await assert.rejects(
       () => refreshAccount(auth, {
         env: { CROLI_AUTH_FILE: file },
+        cacheDir: null,
         fetchImpl: async () => { networkCalls++; throw new Error("不应发出网络请求") },
       }),
       (error) => error.status === 409 && /桌面登录账号/.test(error.message),
@@ -374,6 +422,7 @@ test("Clerk 返回不同 sub 时在 relay 前拒绝合并", async () => {
   let relayCalls = 0
   await assert.rejects(
     () => refreshAccount(account(), {
+      cacheDir: null,
       fetchImpl: async (url) => {
         if (url === CLERK_TOKEN_URL) return json({ access_token: fakeJwt({ sub: "user_B" }), refresh_token: "refresh_new", expires_in: 3600 })
         if (url === RELAY_SEARCH) relayCalls++
@@ -412,5 +461,99 @@ test("被污染的邀请缓存按白名单读取并重建官方 URL", async () =
     assert.ok(!JSON.stringify(result).includes("leaked_"))
   } finally {
     await rm(cacheDir, { recursive: true, force: true })
+  }
+})
+
+test("续期只读识别大写 Croli/auth.json（不写回官方文件，不新建小写 croli 目录，恢复文件隔离）", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "croli-persist-upper-test-"))
+  const xdgDir = join(dir, "xdg")
+  const cacheDir = join(dir, "cache")
+  const upperDir = join(xdgDir, "Croli")
+  const file = join(upperDir, "auth.json")
+  const now = 1_700_000_000_000
+  const desktopJwt = fakeJwt({ sub: "user_test", exp: 2_000_000_000 })
+  const originalDesktop = JSON.stringify({
+    access_token: desktopJwt,
+    refresh_token: "refresh_desktop_upper",
+    expires_at: Math.floor(now / 1000) + 7200,
+  })
+  try {
+    await mkdir(upperDir, { recursive: true })
+    await writeFile(file, originalDesktop)
+    const result = await refreshAccount(account(), {
+      env: { XDG_CONFIG_HOME: xdgDir },
+      cacheDir,
+      now: () => now,
+      fetchImpl: async (url) => {
+        if (url === RELAY_SEARCH) return json({ resources: [{ url: "https://ds.croli.net/v1", sk: "csk_upper_desktop", models: MODEL_SPECS.map((spec) => spec.id) }] })
+        throw new Error(`unexpected ${url}`)
+      },
+    })
+    assert.equal(result.access, "csk_upper_desktop")
+    assert.equal(result.refresh, "refresh_desktop_upper")
+    assert.equal(await readFile(file, "utf8"), originalDesktop)
+    assert.deepEqual(await readdir(xdgDir), ["Croli"])
+    const recovered = JSON.parse(await readFile(recoverySessionFile("user_test", cacheDir), "utf8"))
+    assert.equal(recovered.access_token, desktopJwt)
+    assert.equal(recovered.refresh_token, "refresh_desktop_upper")
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("续期期间或之后桌面端切为 B 账号时，官方 auth.json 全程只读不被 A 覆写，且恢复文件按 uid 隔离", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "croli-persist-switch-test-"))
+  const cacheDir = join(dir, "cache")
+  const file = join(dir, "auth.json")
+  const now = 1_700_000_000_000
+  const jwtA = fakeJwt({ sub: "user_A", exp: 2_000_000_000 })
+  const jwtB = fakeJwt({ sub: "user_B", exp: 2_100_000_000 })
+  const nextJwtA = fakeJwt({ sub: "user_A", exp: 2_050_000_000 })
+  const authA = {
+    type: "oauth",
+    access: "csk_A_old",
+    refresh: "refresh_A_old",
+    uid: "user_A",
+    metadata: { userId: "user_A", croliAccessToken: jwtA },
+  }
+  const desktopBRaw = JSON.stringify({
+    access_token: jwtB,
+    refresh_token: "refresh_B_keep",
+    expires_at: Math.floor(now / 1000) + 9000,
+  })
+  try {
+    await writeFile(file, JSON.stringify({
+      access_token: jwtA,
+      refresh_token: "refresh_A_old",
+      expires_at: Math.floor(now / 1000) + 7200,
+    }))
+    const result = await refreshAccount(authA, {
+      env: { CROLI_AUTH_FILE: file },
+      cacheDir,
+      now: () => now,
+      fetchImpl: async (url) => {
+        if (url === CLERK_TOKEN_URL) {
+          // 模拟 Clerk 请求期间或落盘前瞬间桌面客户端切为 user_B
+          await writeFile(file, desktopBRaw)
+          return json({ access_token: nextJwtA, refresh_token: "refresh_A_new", expires_in: 3600 })
+        }
+        if (url === RELAY_SEARCH) {
+          return json({ resources: [{ url: "https://ds.croli.net/v1", sk: "csk_A_new", models: MODEL_SPECS.map((spec) => spec.id) }] })
+        }
+        throw new Error(`unexpected ${url}`)
+      },
+    })
+    assert.equal(result.access, "csk_A_new")
+    assert.equal(result.refresh, "refresh_A_new")
+    assert.equal(result.metadata.userId, "user_A")
+    assert.equal(result.metadata.croliAccessToken, nextJwtA)
+
+    assert.equal(await readFile(file, "utf8"), desktopBRaw, "官方 auth.json 全程只读，绝不被 A 覆写")
+    const recA = JSON.parse(await readFile(recoverySessionFile("user_A", cacheDir), "utf8"))
+    assert.equal(recA.userId, "user_A")
+    assert.equal(recA.refresh_token, "refresh_A_new")
+    await assert.rejects(() => readFile(recoverySessionFile("user_B", cacheDir), "utf8"))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
   }
 })

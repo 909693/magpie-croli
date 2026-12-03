@@ -144,29 +144,58 @@ function jwtPayload(token) {
   }
 }
 
-export function defaultCroliAuthFiles(env = process.env) {
+const CROLI_CONFIG_DIR_NAMES = Object.freeze(["Croli", "croli"])
+
+function configRoots(env = process.env, platform = process.platform, home) {
+  const resolvedHome = home ?? (env !== process.env ? (env.HOME || env.USERPROFILE || homedir()) : homedir())
+  const roots = []
+  if (env.APPDATA) roots.push(env.APPDATA)
+  if (platform === "darwin") roots.push(join(resolvedHome, "Library", "Application Support"))
+  const xdg = String(env.XDG_CONFIG_HOME ?? "").trim()
+  roots.push(xdg || join(resolvedHome, ".config"))
+  return [...new Set(roots)]
+}
+
+function escapeRegExp(text) {
+  return String(text ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+function formatTriedPath(file, homePrefix = homedir(), platform = process.platform) {
+  if (!homePrefix || homePrefix === "/") return file
+  const matched = platform === "win32"
+    ? file.toLowerCase().startsWith(homePrefix.toLowerCase())
+    : file.startsWith(homePrefix)
+  if (!matched) return file
+  const rest = file.slice(homePrefix.length)
+  if (rest === "" || rest.startsWith("/") || rest.startsWith("\\")) return `~${rest}`
+  return file
+}
+
+function redactHome(text, homePrefix = homedir(), platform = process.platform) {
+  let out = String(text ?? "")
+  if (!homePrefix || homePrefix === "/") return out
+  const flags = platform === "win32" ? "gi" : "g"
+  const variants = new Set([homePrefix, homePrefix.replaceAll("\\", "/"), homePrefix.replaceAll("/", "\\")])
+  for (const prefix of variants) {
+    if (!prefix) continue
+    out = out.replace(new RegExp(`${escapeRegExp(prefix)}(?=$|[\\\\/'"\\s,，）)])`, flags), "~")
+  }
+  return out
+}
+
+export function defaultCroliAuthFiles(env = process.env, { platform = process.platform, home } = {}) {
   if (env.CROLI_AUTH_FILE) return [env.CROLI_AUTH_FILE]
   const files = []
-  if (env.APPDATA) files.push(join(env.APPDATA, "croli", "auth.json"))
-  files.push(join(homedir(), ".config", "croli", "auth.json"))
+  for (const root of configRoots(env, platform, home)) {
+    for (const name of CROLI_CONFIG_DIR_NAMES) files.push(join(root, name, "auth.json"))
+  }
   return [...new Set(files)]
 }
 
-export async function importDesktopKey({ authFile, fetchImpl = fetch, env = process.env } = {}) {
-  const files = authFile ? [authFile] : defaultCroliAuthFiles(env)
-  let document
-  let source
-  let lastError
-  for (const file of files) {
-    try {
-      document = JSON.parse(await readFile(file, "utf8"))
-      source = file
-      break
-    } catch (error) {
-      lastError = error
-    }
+export async function importDesktopDocument(document, { source = "", fetchImpl = fetch } = {}) {
+  if (!document || typeof document !== "object") {
+    throw fail("Croli 登录态内容无效", 401, CODES.signInRequired)
   }
-  if (!document) throw fail(`没有读到 Croli 登录态：${lastError?.message ?? "auth.json 不存在"}`, 401, CODES.signInRequired)
   const exchanged = await exchangeRelayKey(document.access_token, { fetchImpl })
   const payload = jwtPayload(document.access_token)
   const expiresAt = Number(document.expires_at) > 0 ? Number(document.expires_at) * 1000 : Number(payload.exp) > 0 ? Number(payload.exp) * 1000 : 0
@@ -183,6 +212,39 @@ export async function importDesktopKey({ authFile, fetchImpl = fetch, env = proc
     },
     source,
   }
+}
+
+export async function importDesktopKey({ authFile, fetchImpl = fetch, env = process.env, platform = process.platform, home } = {}) {
+  const files = authFile ? [authFile] : defaultCroliAuthFiles(env, { platform, home })
+  let document
+  let source
+  let lastError
+  for (const file of files) {
+    try {
+      document = JSON.parse(await readFile(file, "utf8"))
+      source = file
+      break
+    } catch (error) {
+      lastError = error
+    }
+  }
+  if (!document) {
+    const hostHome = homedir()
+    const redactAll = (value) => {
+      let out = redactHome(value, hostHome, process.platform)
+      if (home && home !== hostHome) out = redactHome(out, home, platform)
+      return out
+    }
+    const formatAll = (file) => {
+      const formatted = formatTriedPath(file, hostHome, process.platform)
+      if (formatted !== file || !home || home === hostHome) return formatted
+      return formatTriedPath(file, home, platform)
+    }
+    const detail = redactAll(lastError?.message ?? "auth.json 不存在")
+    const tried = files.map((file) => redactAll(formatAll(file))).join(", ")
+    throw fail(`没有读到 Croli 登录态：${detail}（找过 ${tried}）`, 401, CODES.signInRequired)
+  }
+  return importDesktopDocument(document, { source, fetchImpl })
 }
 
 export async function fetchCredits(auth, { fetchImpl = fetch, now = Date.now } = {}) {

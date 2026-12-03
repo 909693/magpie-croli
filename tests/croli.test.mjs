@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { mkdtemp, writeFile, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
+import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises"
+import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 
 import { CroliAuthPlugin } from "../index.mjs"
@@ -23,6 +23,7 @@ import {
   forwardRequest,
   fetchLiveModels,
   exchangeRelayKey,
+  defaultCroliAuthFiles,
   importDesktopKey,
   fetchCredits,
 } from "../src/croli.mjs"
@@ -262,4 +263,133 @@ test("积分读取失败时仍保留邀请窗口，不改写到 user 字段", as
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test("defaultCroliAuthFiles 按平台大写 Croli 优先、小写 croli 回退并尊重环境变量", () => {
+  const winFiles = defaultCroliAuthFiles(
+    { APPDATA: "D:\\MockAppData", USERPROFILE: "D:\\MockUser" },
+    { platform: "win32" },
+  )
+  assert.deepEqual(winFiles, [
+    join("D:\\MockAppData", "Croli", "auth.json"),
+    join("D:\\MockAppData", "croli", "auth.json"),
+    join("D:\\MockUser", ".config", "Croli", "auth.json"),
+    join("D:\\MockUser", ".config", "croli", "auth.json"),
+  ])
+
+  const macFiles = defaultCroliAuthFiles(
+    { HOME: "/Users/mock-croli" },
+    { platform: "darwin" },
+  )
+  assert.deepEqual(macFiles, [
+    join("/Users/mock-croli", "Library", "Application Support", "Croli", "auth.json"),
+    join("/Users/mock-croli", "Library", "Application Support", "croli", "auth.json"),
+    join("/Users/mock-croli", ".config", "Croli", "auth.json"),
+    join("/Users/mock-croli", ".config", "croli", "auth.json"),
+  ])
+
+  const linuxFiles = defaultCroliAuthFiles(
+    { HOME: "/home/mock-croli" },
+    { platform: "linux" },
+  )
+  assert.deepEqual(linuxFiles, [
+    join("/home/mock-croli", ".config", "Croli", "auth.json"),
+    join("/home/mock-croli", ".config", "croli", "auth.json"),
+  ])
+
+  const xdgFiles = defaultCroliAuthFiles(
+    { HOME: "/home/mock-croli", XDG_CONFIG_HOME: "/xdg/custom" },
+    { platform: "linux" },
+  )
+  assert.deepEqual(xdgFiles, [
+    join("/xdg/custom", "Croli", "auth.json"),
+    join("/xdg/custom", "croli", "auth.json"),
+  ])
+
+  const overrideFiles = defaultCroliAuthFiles(
+    { CROLI_AUTH_FILE: "/override/auth.json", APPDATA: "D:\\MockAppData", XDG_CONFIG_HOME: "/xdg/custom" },
+    { platform: "win32" },
+  )
+  assert.deepEqual(overrideFiles, ["/override/auth.json"])
+})
+
+test("仅存在大写 Croli/auth.json 时 importDesktopKey 成功导入", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "magpie-croli-upper-"))
+  try {
+    const macDir = join(dir, "Library", "Application Support", "Croli")
+    await mkdir(macDir, { recursive: true })
+    const file = join(macDir, "auth.json")
+    const token = fakeJwt({ sub: "user_upper", exp: 2_000_000_000 })
+    await writeFile(file, JSON.stringify({ access_token: token, refresh_token: "refresh_upper", expires_at: 2_000_000_000 }))
+    const result = await importDesktopKey({
+      env: { HOME: dir },
+      platform: "darwin",
+      fetchImpl: async () => json({ resources: [{ url: BASE, sk: "csk_upper", models: MODEL_SPECS.map((spec) => spec.id) }] }),
+    })
+    assert.equal(result.key, "csk_upper")
+    assert.equal(result.uid, "user_upper")
+    assert.equal(result.source, file)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("读不到登录态时报错列出尝试过的 Croli 与 croli 路径", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "magpie-croli-missing-"))
+  try {
+    await assert.rejects(
+      () => importDesktopKey({ env: { XDG_CONFIG_HOME: dir }, platform: "linux" }),
+      (error) => {
+        assert.equal(error.status, 401)
+        assert.equal(error.code, CODES.signInRequired)
+        assert.match(error.message, /没有读到 Croli 登录态/)
+        assert.match(error.message, /找过 /)
+        assert.ok(error.message.includes(join("Croli", "auth.json")), error.message)
+        assert.ok(error.message.includes(join("croli", "auth.json")), error.message)
+        const home = homedir()
+        if (home && home !== "/" && dir.startsWith(home)) {
+          assert.ok(error.message.includes("~"), error.message)
+          assert.equal(error.message.includes(home), false, "报错原文与路径列表均不得泄露真实主目录路径")
+        }
+        return true
+      },
+    )
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("Windows 大小写变体主目录报错也能脱敏为 ~，Linux 仍区分大小写", async () => {
+  const winHome = join("C:\\NonExistentMockRoot", "MockWinUser")
+  const winLowerAppData = join("c:\\nonexistentmockroot", "mockwinuser", "AppData")
+  await assert.rejects(
+    () => importDesktopKey({ env: { APPDATA: winLowerAppData }, home: winHome, platform: "win32" }),
+    (error) => {
+      assert.ok(error.message.includes("~"), error.message)
+      assert.equal(error.message.toLowerCase().includes("mockwinuser"), false, "Windows 下大小写不同的主目录也必须脱敏")
+      return true
+    },
+  )
+
+  if (process.platform === "win32") {
+    const lowerHostSub = join(homedir().toLowerCase(), "magpie-nonexistent-case-probe")
+    await assert.rejects(
+      () => importDesktopKey({ env: { XDG_CONFIG_HOME: lowerHostSub }, platform: "win32" }),
+      (error) => {
+        assert.ok(error.message.includes("~"), error.message)
+        assert.equal(error.message.toLowerCase().includes(homedir().toLowerCase()), false)
+        return true
+      },
+    )
+  }
+
+  const linuxHome = "/nonexistent-mock/MockLinuxUser"
+  const linuxLowerXdg = "/nonexistent-mock/mocklinuxuser/.config"
+  await assert.rejects(
+    () => importDesktopKey({ env: { XDG_CONFIG_HOME: linuxLowerXdg }, home: linuxHome, platform: "linux" }),
+    (error) => {
+      assert.equal(error.message.includes("mocklinuxuser"), true, "Linux 区分大小写，不同大小写路径不应误替换")
+      return true
+    },
+  )
 })

@@ -1,5 +1,33 @@
 # 更新记录
 
+## 0.1.12 — 2026-12-03
+
+**补齐 macOS / Linux 登录态与设备私钥读取，新增网页授权登录并修复邀请注册导入**
+
+- **跨平台登录态目录（#2）**：`defaultCroliAuthFiles()` 补齐 macOS `~/Library/Application Support/Croli`、
+  Linux `$XDG_CONFIG_HOME/Croli`（默认 `~/.config/Croli`）与 Windows `%APPDATA%\Croli`；
+  目录名统一大写 `Croli` 优先、小写 `croli` 回退，导入与续期只读共用同一候选列表，
+  读不到登录态时错误会列出查找过的路径，并对报错里的本机主目录路径统一脱敏为 `~`（Windows 下兼容大小写变体与斜杠变体）。
+- **跨平台设备私钥读取（#1）**：`src/device-sign.mjs` 新增 macOS 登录钥匙串
+  （`security find-generic-password`，`service=croli`，优先 `account=secret:free-device-key` 回退 `free-device-key`）
+  与 Linux Secret Service（`secret-tool lookup`）读取，按平台分派并给出对应系统的缺失指引；
+  损坏 PKCS#8 内容不抛未捕获异常。
+- **新增网页授权登录（#7）**：新增 `src/web-login.mjs` 与登录方式 `methods[1]`
+  「网页授权登录（浏览器可在其他设备）」，走 Clerk OAuth 2.0 + PKCE（S256，`127.0.0.1:<端口>/callback`），
+  桌面端自动打开浏览器授权页，无桌面/远程环境支持把回调地址粘回 magpie 完成导入；
+  `callback()` 支持独立取消信号并立即释放监听端口。
+- **修复邀请注册导入（#7）**：`methods[2]`「使用邀请链接注册并导入」移除 `opened: true`，
+  不再在 `callback()` 里立即读入启动前已存在的旧桌面端 `auth.json`；改为自动打开邀请页面，
+  并在 `callback()` 中并发竞态网页 OAuth 授权与桌面端新账号检测，检测到新号后直接用该次检测快照换 Key
+  （防止在途切回旧账号或无关账号造成串号；支持独立取消信号立即释放端口与轮询）。
+- **续期恢复隔离（`src/croli-account.mjs`）**：`refreshAccount()` 轮换后的新会话改为原子落盘到按 `uid` 隔离的插件恢复文件
+  （`~/.cache/magpie/croli-session__<账号指纹>.json`），对官方客户端 `Croli/auth.json` 全程只读不再写回，
+  彻底消除在途切号覆写桌面新账号的风险；同时保留宿主未落盘时的断续恢复与官方同账号先续期的只读跟进。
+- `src/oauth-pkce.mjs`：`startLoopback` 新增可选 `unrefUntilWait`，避免仅调 `authorize()` 时悬挂事件循环。
+- 测试：`tests/web-login.test.mjs`、`tests/device-sign.test.mjs`、`tests/croli.test.mjs`、
+  `tests/croli-account.test.mjs`、`tests/croli-invite-source.test.mjs`、`tests/mount.test.mjs`
+  扩充跨平台分支与 Issue #1 / #2 / #7、恢复隔离、竞态及取消信号回归用例（`npm run test:ci` 共 458 项全过）。
+
 ## 0.1.11 — 2026-12-03
 
 **新增自检工具：确认「这个名字背后现在到底是谁在服务」**

@@ -9,22 +9,22 @@
 | 插件 | `magpie-croli` |
 | 显示名 | `Croli 免费模型 Croli Free Models` |
 | provider | `croli` |
-| 当前版本 | `0.1.5`（GitHub 源码与 Release，未发 npm） |
+| 当前版本 | `0.1.12`（GitHub 源码与 Release，未发 npm） |
 | 上游脚手架 | `MYCF711/magpie-plugin-scaffold` v0.3.14 / `d4c7a5014f64f3582b92a9a3e543949b57c6e96c` |
-| 定位 | 四模型原生 API Key 直通，脱离 Croli 客户端，零客户端提示词注入 |
+| 定位 | 多模型原生 API Key 直通，脱离 Croli 客户端，零客户端提示词注入 |
 
-## 二、当前状态（2026-11-20）
+## 二、当前状态（2026-12-03）
 
 ```text
-分支        main（GitHub MYCF711/magpie-croli 首发）
-版本        0.1.5
+分支        feat/cross-platform-and-web-oauth → main
+版本        0.1.12
 发布状态    GitHub 源码与 Release；无 npm
 ```
 
 | 资产 | 数量 |
 |---|---:|
-| `src/` 模块 | 34 个 |
-| `tests/` | 35 个 / 437 条 |
+| `src/` 模块 | 35 个 |
+| `tests/` | 36 个 / 458 条 |
 | 对外模型 | 8 个（6 个当前可用） |
 | 图片实测 | 4 / 4 通过 |
 | 独立流式实测 | 4 / 4 通过 |
