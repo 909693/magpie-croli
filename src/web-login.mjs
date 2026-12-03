@@ -214,8 +214,8 @@ export function waitForNewDesktopAccount({
         // 读取异常忽略，继续下一次轮询。
       }
       if (done) return
+      // Keep polling timer referenced while awaited; cleanup() clears it on resolve or signal abort.
       timer = setTimeout(poll, interval)
-      timer.unref?.()
     }
 
     void poll()
