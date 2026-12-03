@@ -65,6 +65,7 @@ function assertPositiveNumber(value, name) {
  *   signal?: AbortSignal,
  *   successHtml?: string | ((ctx: object) => string),
  *   failureHtml?: string | ((ctx: object) => string),
+ *   unrefUntilWait?: boolean,
  * }} options
  * @returns {Promise<{
  *   redirectUri: string,
@@ -80,6 +81,7 @@ export async function startLoopback({
   signal,
   successHtml,
   failureHtml,
+  unrefUntilWait = false,
 } = {}) {
   if (typeof state !== "string" || state.trim() === "") {
     throw new TypeError("startLoopback: state 必须是非空字符串（先用 randomState() 生成）")
@@ -193,6 +195,7 @@ export async function startLoopback({
     })
     server.listen(0, "127.0.0.1", () => {
       listening = true
+      if (unrefUntilWait) server.unref?.()
       resolve()
     })
   })
@@ -217,6 +220,7 @@ export async function startLoopback({
       if (settled) {
         return settled.ok ? Promise.resolve(settled.value) : Promise.reject(settled.value)
       }
+      if (unrefUntilWait) server?.ref?.()
       return new Promise((resolve, reject) => waiters.push({ resolve, reject }))
     },
     close() {

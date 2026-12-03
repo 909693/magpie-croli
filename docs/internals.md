@@ -13,7 +13,9 @@ DSH / 其他 OpenAI 客户端
 插件由 `MYCF711/magpie-plugin-scaffold` 的 `create.mjs` 生成，保留九项钩子、通用模块、检查器与测试结构。
 
 - `index.mjs`：只负责装配 config/auth/models/usage/checkin/chat.headers。
-- `src/croli.mjs`：网关目录、一次性导入、额度读取和请求转发。
+- `src/croli.mjs`：网关目录、一次性导入（含跨平台 `Croli/auth.json` 候选路径）、额度读取和请求转发。
+- `src/device-sign.mjs`：跨平台设备私钥读取（Windows 凭据管理器 / macOS 登录钥匙串 / Linux `secret-tool`）与网关请求签名。
+- `src/web-login.mjs`：Clerk OAuth 2.0 + PKCE 网页授权登录与本机新账号切换检测。
 - `src/croli-account.mjs`：Clerk 续期、每日任务、真实对话完成上报与邀请缓存。
 - `scripts/verify-live.mjs`：只接受环境变量中的 Key，独立验证各模型的流式请求。
 - `scripts/verify-account.mjs`：真实签到状态、每日任务和公开邀请链接验收。
@@ -24,17 +26,34 @@ DSH / 其他 OpenAI 客户端
 
 宿主直接保存 `{ type: "api", key }`。这是推荐路径：没有 `authorize()`、没有网络、没有 OAuth 刷新。
 
-### 一次性导入
+### 一次性导入（`auth.methods[0]`）
 
 `auth.methods[0]` 使用脚手架的本机客户端导入形态：
 
 1. `authorize()` 立即返回 `opened: true`，不等待网络。
-2. `callback()` 读取一次 Croli `auth.json` 的 Clerk access token。
+2. `callback()` 按平台配置根读取一次 Croli `auth.json` 的 Clerk access token（**目录名大写 `Croli` 优先、小写 `croli` 回退**）：Windows `%APPDATA%\Croli`、macOS `~/Library/Application Support/Croli`、Linux `$XDG_CONFIG_HOME/Croli`（默认 `~/.config/Croli`）；找不到时报错会列出找过的路径。
 3. 用 `GET https://api.croli.net/relay/api/relay/search` 换取覆盖核心模型的 `sk`（判据见 `CORE_MODEL_IDS`）。
 4. 宿主保存 `{ type: "oauth", access: <sk>, refresh: <Clerk refresh token>, expires: <ms> }`。
 5. 聊天只使用 `sk`；账户 JWT 用于积分、签到、每日任务和邀请。
 
-`refresh()` 通过 `https://clerk.croli.net/oauth/token` 的公共客户端表单续期，只发送 `grant_type`、`client_id`、`refresh_token` 三项。新 refresh token 非空就替换，否则保留旧值；同账号 single-flight。遇到 `invalid_grant` 时，仅在本机登录文件提供了不同 token 的情况下重试一次，用于兼容官方客户端已经轮换 token 的场景。刷新成功后会先把新 access/refresh token 原子写回本机 Croli `auth.json`，再换网关 Key；relay 临时失败时保留旧 `csk_` Key，避免一次性 refresh token 因宿主没来得及落盘而永久失效。网络错误不会误删账号。
+### 网页授权登录（`auth.methods[1]`）
+
+`auth.methods[1]` 实现见 `src/web-login.mjs`（复用 `src/oauth-pkce.mjs`）：
+
+1. `beginWebLogin()` 启动仅绑定 `127.0.0.1:0` 的 `/callback` 监听（`unrefUntilWait: true`），构造 `https://clerk.croli.net/oauth/authorize` PKCE（S256）授权 URL（Clerk 仅接受 `127.0.0.1` 回环地址，不接受 `localhost`）。
+2. `authorize()` 不设 `opened: true`：桌面端自动打开浏览器，无桌面/远程环境由宿主提取 URL 中的 `127.0.0.1:<端口>` 提供粘贴回调入口。
+3. `callback()` 收到 `code` 后调用 `exchangeAuthorizationCode()` 换取 Clerk token 与 `refresh_token`，再调用 `exchangeRelayKey()` 换取网关 `csk_`，保存 `metadata.source: "web-oauth"`。
+
+### 邀请注册并导入（`auth.methods[2]`）
+
+`auth.methods[2]` 在 `ask()` 中按 `inviteSource` 选择或输入邀请码（`authorize()` 零出站），随后：
+
+1. `authorize()` 不设 `opened: true`，让宿主自动打开邀请注册链接，并记录当前本机 `baselineUid` 与新生成的网页 OAuth 授权地址（放进 `instructions`）。
+2. `callback()` 绝不直接导入启动前已存在的旧 `auth.json`，而是并发等待先完成的任一分支：用户在浏览器打开 `instructions` 里的网页授权链接完成 OAuth 回调，或桌面端 `auth.json` 切换到与 `baselineUid` 不同的新 `sub`（同账号后台续期不触发）。
+
+（`auth.methods[3]` 为手动粘贴 `csk_...` 网关 API Key。）
+
+`refresh()` 通过 `https://clerk.croli.net/oauth/token` 的公共客户端表单续期，只发送 `grant_type`、`client_id`、`refresh_token` 三项。新 refresh token 非空就替换，否则保留旧值；同账号 single-flight。遇到 `invalid_grant` 时，仅在本机恢复文件或同账号桌面文件提供了不同 token 的情况下依次重试一次，用于兼容宿主崩溃未落盘或官方客户端已先续期的场景。刷新成功后会把新 access/refresh token 原子落盘到按账号 `uid` 隔离的插件恢复文件（`~/.cache/magpie/croli-session__<账号指纹>.json`），再换网关 Key；对官方客户端 `Croli/auth.json` 全程保持只读，绝不写回覆盖在途切换的其他账号。relay 临时失败时保留旧 `csk_` Key，网络错误不会误删账号。
 
 纯 API Key 不进入刷新链，聊天始终不依赖官方客户端进程。网关目录没有返回 `sk` 的 TTL；Key 被吊销或轮换时，重新导入即可。
 

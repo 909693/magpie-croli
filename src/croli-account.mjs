@@ -1,14 +1,14 @@
 // Croli 账户能力：Clerk 续期、每日任务、邀请码与真实对话完成上报。
 // 秘密只存在 magpie 凭证对象内；邀请缓存只保存可公开的 code / URL / 奖励统计。
-import { readFile, writeFile, rename, rm } from "node:fs/promises"
+import { readFile, writeFile, mkdir, rename, rm } from "node:fs/promises"
 import { randomUUID } from "node:crypto"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 
 import { fingerprint } from "./credential.mjs"
 import { CODES, OFFICIAL_UA, errorText, readBody } from "./http.mjs"
 import { readJson, writeJson } from "./store.mjs"
-import { PROVIDER, defaultCroliAuthFiles, exchangeRelayKey, importDesktopKey } from "./croli.mjs"
+import { PROVIDER, defaultCroliAuthFiles, exchangeRelayKey, importDesktopDocument } from "./croli.mjs"
 import { readPreferredUid } from "./preferred.mjs"
 
 export const CLERK_TOKEN_URL = "https://clerk.croli.net/oauth/token"
@@ -96,49 +96,63 @@ async function readDesktopAuth(env) {
   return {}
 }
 
-/** 找到本机实际存在的 Croli 登录文件；不存在就不碰。 */
-async function existingDesktopAuthFile(env) {
-  for (const file of defaultCroliAuthFiles(env)) {
-    try {
-      await readFile(file, "utf8")
-      return file
-    } catch {}
+function defaultRecoveryCacheDir(env = process.env) {
+  const home = env !== process.env ? (env.HOME || env.USERPROFILE || homedir()) : homedir()
+  return join(home, ".cache", "magpie")
+}
+
+/** 按账号隔离的 Clerk 续期恢复文件（不碰官方客户端的 Croli/auth.json）。 */
+export function recoverySessionFile(uid, cacheDir = defaultRecoveryCacheDir()) {
+  return join(cacheDir, `croli-session__${fingerprint(uid)}.json`)
+}
+
+async function readRecoverySession(uid, cacheDir) {
+  if (!cacheDir || !uid) return null
+  try {
+    const data = JSON.parse(await readFile(recoverySessionFile(uid, cacheDir), "utf8"))
+    if (!data || typeof data !== "object" || data.userId !== uid) return null
+    const accessToken = secret(data.access_token)
+    if (!accessToken || jwtSub(accessToken) !== uid) return null
+    return {
+      accessToken,
+      refreshToken: secret(data.refresh_token),
+      expiresAt: Number(data.expires_at) > 0 ? Number(data.expires_at) * 1000 : 0,
+    }
+  } catch {
+    return null
   }
-  return null
 }
 
 /**
- * 把 Clerk 轮换后的新会话写回本机 Croli 登录文件（原子替换）。
+ * 把 Clerk 轮换后的新会话落盘到按账号隔离的插件恢复文件（原子替换，不覆盖桌面 auth.json）。
  *
- * 为什么必须写：refresh_token 是一次性的，Clerk 刷新成功那一刻旧 token 就失效了。
- * 如果只把新 token 交给宿主保存，而宿主在落盘前崩溃/退出，下一次刷新就永远
- * invalid_grant，只能让用户重新导入。先写回官方客户端的 auth.json，客户端和插件
- * 共用同一份最新会话，重启后也能接着续。
- *
- * 只在文件已存在时更新，且调用方先确认 uid 一致，不覆盖别的账号。
+ * refresh_token 是一次性的：Clerk 刷新成功那一刻旧 token 就失效了。如果宿主在落盘前
+ * 崩溃/退出，下次 refresh 可从同一 uid 的隔离恢复文件继续续期，同时对官方客户端目录
+ * 保持完全只读，避免在途切号时把桌面新账号覆盖回旧账号。
  */
-async function persistDesktopAuth(env, { accessToken, refreshToken, expiresAt }) {
+async function persistRecoverySession(uid, cacheDir, { accessToken, refreshToken, expiresAt }) {
+  if (!cacheDir || !uid) return false
   const token = secret(accessToken)
   const refresh = secret(refreshToken)
-  if (!token || !refresh || !Number.isFinite(expiresAt)) return false
-  const file = await existingDesktopAuthFile(env)
-  if (!file) return false
-  let current
-  try {
-    current = JSON.parse(await readFile(file, "utf8"))
-  } catch {
-    return false
-  }
-  if (!current || typeof current !== "object") return false
-  const next = {
-    ...current,
-    access_token: token,
-    refresh_token: refresh,
-    expires_at: Math.floor(expiresAt / 1000),
-  }
+  if (!token || !refresh || !Number.isFinite(expiresAt) || jwtSub(token) !== uid) return false
+  const file = recoverySessionFile(uid, cacheDir)
   const tmp = `${file}.magpie-${process.pid}-${randomUUID()}.tmp`
   try {
-    await writeFile(tmp, JSON.stringify(next, null, 2), { mode: 0o600 })
+    await mkdir(dirname(file), { recursive: true, mode: 0o700 })
+    await writeFile(
+      tmp,
+      JSON.stringify(
+        {
+          userId: uid,
+          access_token: token,
+          refresh_token: refresh,
+          expires_at: Math.floor(expiresAt / 1000),
+        },
+        null,
+        2,
+      ),
+      { mode: 0o600, flag: "wx" },
+    )
     await rename(tmp, file)
     return true
   } catch {
@@ -161,25 +175,51 @@ function importedRecord(imported, auth, now) {
 }
 
 /** 由 magpie auth.refresh 调用；只有 invalid_grant 才标登录失效，网络错误保留账号。 */
-export async function refreshAccount(auth, { fetchImpl = fetch, env = process.env, now = Date.now } = {}) {
+export async function refreshAccount(auth, { fetchImpl = fetch, env = process.env, now = Date.now, cacheDir } = {}) {
   if (!auth || auth.type === "api") return undefined
-  if (!expectedUid(auth)) throw fail("当前 Croli 账号缺少 userId，已阻止凭证回退；请重新一次性导入", 401, CODES.signInRequired)
-  const desktop = await readDesktopAuth(env)
-  const desktopSub = jwtSub(desktop.access_token)
-  const desktopAllowed = desktopSub && desktopSub === expectedUid(auth)
-  const desktopAccess = secret(desktop.access_token)
-  const desktopExpires = Number(desktop.expires_at) > 0 ? Number(desktop.expires_at) * 1000 : 0
+  const uid = expectedUid(auth)
+  if (!uid) throw fail("当前 Croli 账号缺少 userId，已阻止凭证回退；请重新一次性导入", 401, CODES.signInRequired)
+  const resolvedCacheDir = cacheDir === undefined ? defaultRecoveryCacheDir(env) : cacheDir
   const currentJwt = accountJwt(auth)
 
-  // 官方客户端可能已经先续过：它的 access token 更新且未过期时，直接用它换 Key，
+  const recovered = await readRecoverySession(uid, resolvedCacheDir)
+  if (recovered && recovered.accessToken !== currentJwt && recovered.expiresAt > now() + 60_000) {
+    let relayKey = secret(auth?.access)
+    try {
+      const relay = await exchangeRelayKey(recovered.accessToken, { fetchImpl })
+      relayKey = relay.key
+    } catch (error) {
+      if (!relayKey) throw error
+    }
+    return {
+      access: relayKey,
+      refresh: recovered.refreshToken || secret(auth?.refresh),
+      expires: recovered.expiresAt,
+      metadata: {
+        ...(auth.metadata ?? {}),
+        kind: "croli-gateway-key",
+        userId: uid,
+        croliAccessToken: recovered.accessToken,
+        croliExpiresAt: new Date(recovered.expiresAt).toISOString(),
+      },
+    }
+  }
+
+  const desktop = await readDesktopAuth(env)
+  const desktopSub = jwtSub(desktop.access_token)
+  const desktopAllowed = desktopSub && desktopSub === uid
+  const desktopAccess = secret(desktop.access_token)
+  const desktopExpires = Number(desktop.expires_at) > 0 ? Number(desktop.expires_at) * 1000 : 0
+
+  // 官方客户端可能已经先续过：它的 access token 更新且未过期时，直接用同一份快照换 Key，
   // 不再花 refresh token（一次性 token 省一次消耗，也避开两边同时轮换的竞争）。
   if (desktopAllowed && desktopAccess && desktopAccess !== currentJwt && desktopExpires > now() + 60_000) {
     try {
-      const imported = await importDesktopKey({ fetchImpl, env })
+      const imported = await importDesktopDocument(desktop, { fetchImpl })
       assertUidMatch(auth, imported.uid, "桌面登录账号")
       const record = importedRecord(imported, auth, now)
       if (record.expires > now() + 60_000) {
-        await persistDesktopAuth(env, {
+        await persistRecoverySession(uid, resolvedCacheDir, {
           accessToken: record.metadata.croliAccessToken,
           refreshToken: record.refresh,
           expiresAt: record.expires,
@@ -192,12 +232,11 @@ export async function refreshAccount(auth, { fetchImpl = fetch, env = process.en
     }
   }
 
-  let token = secret(auth.refresh)
-  if (!token && desktopAllowed) token = secret(desktop.refresh_token)
+  let token = secret(auth.refresh) || recovered?.refreshToken || (desktopAllowed ? secret(desktop.refresh_token) : "")
   if (!token) {
-    // 先在本地验证账号，再允许 importDesktopKey 进入 relay，避免任何 A/B 交换请求。
+    // 先在本地验证账号，再允许进入 relay，避免任何 A/B 交换请求。
     assertUidMatch(auth, desktopSub, "桌面登录账号")
-    const imported = await importDesktopKey({ fetchImpl, env })
+    const imported = await importDesktopDocument(desktop, { fetchImpl })
     assertUidMatch(auth, imported.uid, "桌面登录账号")
     return importedRecord(imported, auth, now)
   }
@@ -218,21 +257,25 @@ export async function refreshAccount(auth, { fetchImpl = fetch, env = process.en
   try {
     renewed = await exchange(token)
   } catch (error) {
-    const desktopToken = secret(desktop.refresh_token)
     if (error?.vendorCode !== "invalid_grant") throw error
-    // 官方客户端可能刚轮换过；只在其文件提供了不同 token 时重试一次。
-    if (desktopToken && desktopToken !== token && desktopAllowed) {
-      token = desktopToken
+    const desktopToken = secret(desktop.refresh_token)
+    const fallbacks = [...new Set([recovered?.refreshToken, desktopAllowed ? desktopToken : ""].filter((item) => item && item !== token))]
+    let retryError = error
+    for (const candidate of fallbacks) {
+      token = candidate
       try {
         renewed = await exchange(token)
-      } catch (retryError) {
-        if (retryError?.vendorCode === "invalid_grant") retryError.signIn = "expired"
-        throw retryError
+        retryError = null
+        break
+      } catch (err) {
+        retryError = err
+        if (err?.vendorCode !== "invalid_grant") throw err
       }
-    } else {
+    }
+    if (!renewed) {
       if (desktopToken && desktopToken !== token && !desktopAllowed) assertUidMatch(auth, desktopSub, "桌面登录账号")
-      error.signIn = "expired"
-      throw error
+      retryError.signIn = "expired"
+      throw retryError
     }
   }
 
@@ -245,11 +288,13 @@ export async function refreshAccount(auth, { fetchImpl = fetch, env = process.en
   const refreshToken = secret(renewed.refresh_token) || token
   const expires = now() + expiresIn * 1000
 
-  // 先把轮换后的新会话写回本机登录文件，再换网关 Key：
-  // 这样即使 relay 临时失败或宿主没来得及落盘，下一次仍然能从最新 token 续期。
-  if (desktopAllowed) {
-    await persistDesktopAuth(env, { accessToken: jwt, refreshToken, expiresAt: expires })
-  }
+  // 先把轮换后的新会话写进按 uid 隔离的恢复文件，再换网关 Key：
+  // 这样即使 relay 临时失败或宿主没来得及落盘，下一次仍然能从最新 token 续期，且永不覆写官方 auth.json。
+  await persistRecoverySession(uid, resolvedCacheDir, {
+    accessToken: jwt,
+    refreshToken,
+    expiresAt: expires,
+  })
 
   let relay
   try {

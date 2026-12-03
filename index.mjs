@@ -25,10 +25,19 @@ import {
   MODEL_SPECS,
   gatewayKeyOf,
   forwardRequest,
+  exchangeRelayKey,
+  importDesktopDocument,
   importDesktopKey,
   fetchLiveModels,
   fetchCredits,
 } from "./src/croli.mjs"
+import {
+  beginWebLogin,
+  exchangeAuthorizationCode,
+  jwtPayload,
+  readDesktopUid,
+  waitForNewDesktopAccount,
+} from "./src/web-login.mjs"
 
 const PROVIDER_NAME = "Croli 免费模型 Croli Free Models"
 const SDK = "@ai-sdk/openai-compatible"
@@ -75,6 +84,9 @@ export const CroliAuthPlugin = async (_ctx = {}, _options = {}) => {
   }
 
   let pendingInvite = null
+  let activeWebFlow = null
+  let activeInviteFlow = null
+  const nowFn = typeof _options.now === "function" ? _options.now : Date.now
   const cacheDir = () => _options.inviteCacheDir
   const configDir = () => _options.magpieConfigDir
   const accounts = () => readCroliInviteAccounts({ cacheDir: cacheDir(), configDir: configDir() })
@@ -141,20 +153,67 @@ export const CroliAuthPlugin = async (_ctx = {}, _options = {}) => {
       return resolveCroliInviteSource({ preferFirst: true, preferredUid: chosen.uid, cacheDir: cacheDir(), configDir: configDir() })
     }
   }
+  const toSuccessAuth = (imported) => ({
+    type: "success",
+    access: imported.key,
+    refresh: imported.refreshToken,
+    expires: imported.expiresAt,
+    accountId: "",
+    uid: imported.uid,
+    metadata: imported.metadata,
+  })
   const importDesktopResult = async () => {
     try {
-      const imported = await importDesktopKey()
-      return {
-        type: "success",
-        access: imported.key,
-        refresh: imported.refreshToken,
-        expires: imported.expiresAt,
-        accountId: "",
-        uid: imported.uid,
-        metadata: imported.metadata,
-      }
+      const imported = await importDesktopKey({ fetchImpl: _options.fetchImpl, env: _options.env })
+      return toSuccessAuth(imported)
     } catch (error) {
       return { type: "failed", error: String(error?.message ?? error) }
+    }
+  }
+  const importDesktopSnapshotResult = async (snapshot, { expectedUid = "", forbiddenUid = "" } = {}) => {
+    try {
+      const imported = await importDesktopDocument(snapshot?.document, {
+        source: snapshot?.source || "",
+        fetchImpl: _options.fetchImpl,
+      })
+      if (!imported.uid) return { type: "failed", error: "新账号缺少用户标识（uid）" }
+      if (expectedUid && imported.uid !== expectedUid) {
+        return { type: "failed", error: `桌面端账号已变化（${imported.uid}），已取消导入` }
+      }
+      if (forbiddenUid && imported.uid === forbiddenUid) {
+        return { type: "failed", error: "检测到桌面端仍是原账号，请使用新注册账号登录后再试" }
+      }
+      return toSuccessAuth(imported)
+    } catch (error) {
+      return { type: "failed", error: String(error?.message ?? error) }
+    }
+  }
+  const exchangeWebOAuthCode = async (code, flow, signal) => {
+    const tokens = await exchangeAuthorizationCode({
+      code,
+      verifier: flow.verifier,
+      redirectUri: flow.redirectUri,
+      fetchImpl: _options.fetchImpl,
+      signal,
+    })
+    const uid = String(jwtPayload(tokens.accessToken).sub || "").trim()
+    if (!uid) return { type: "failed", error: "Clerk 令牌缺少用户标识（sub）" }
+    const relay = await exchangeRelayKey(tokens.accessToken, { fetchImpl: _options.fetchImpl })
+    const expiresAt = nowFn() + tokens.expiresIn * 1000
+    return {
+      type: "success",
+      access: relay.key,
+      refresh: tokens.refreshToken,
+      expires: expiresAt,
+      accountId: "",
+      uid,
+      metadata: {
+        kind: "croli-gateway-key",
+        userId: uid,
+        croliAccessToken: tokens.accessToken,
+        croliExpiresAt: new Date(expiresAt).toISOString(),
+        source: "web-oauth",
+      },
     }
   }
 
@@ -213,6 +272,57 @@ export const CroliAuthPlugin = async (_ctx = {}, _options = {}) => {
           },
         },
         {
+          // Clerk OAuth 2.0 + PKCE 网页授权：支持本机自动回传，也支持跨设备粘回回调地址。
+          type: "oauth",
+          label: "网页授权登录（浏览器可在其他设备）",
+          async authorize(_inputs, ctx) {
+            activeWebFlow?.close()
+            activeWebFlow = null
+            const flow = await beginWebLogin({
+              signal: ctx?.signal,
+              timeoutMs: _options.oauthTimeoutMs,
+              unrefUntilWait: true,
+            })
+            activeWebFlow = flow
+            return {
+              url: flow.url,
+              instructions: "将在浏览器打开 Croli 授权页（支持 Google / GitHub）。如果浏览器与 magpie 不在同一台机器，登录后页面停在 127.0.0.1 回调地址时，把完整地址粘回 magpie 即可完成。",
+              method: "auto",
+              async callback(_code, callbackCtx) {
+                const signals = [ctx?.signal, callbackCtx?.signal].filter(Boolean)
+                const aborted = signals.find((s) => s.aborted)
+                if (aborted) {
+                  flow.close()
+                  if (activeWebFlow === flow) activeWebFlow = null
+                  return { type: "failed", error: String(aborted.reason?.message ?? aborted.reason ?? "The operation was aborted.") }
+                }
+                const onAbort = () => flow.close()
+                for (const s of signals) s.addEventListener("abort", onAbort, { once: true })
+                const cancelSignal = signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals)
+                try {
+                  const { code } = await flow.wait()
+                  if (signals.some((s) => s.aborted)) {
+                    const first = signals.find((s) => s.aborted)
+                    return { type: "failed", error: String(first?.reason?.message ?? first?.reason ?? "The operation was aborted.") }
+                  }
+                  const out = await exchangeWebOAuthCode(code, flow, cancelSignal)
+                  if (signals.some((s) => s.aborted)) {
+                    const first = signals.find((s) => s.aborted)
+                    return { type: "failed", error: String(first?.reason?.message ?? first?.reason ?? "The operation was aborted.") }
+                  }
+                  return out
+                } catch (error) {
+                  return { type: "failed", error: String(error?.message ?? error) }
+                } finally {
+                  for (const s of signals) s.removeEventListener("abort", onAbort)
+                  flow.close()
+                  if (activeWebFlow === flow) activeWebFlow = null
+                }
+              },
+            }
+          },
+        },
+        {
           // 新账号注册：默认使用首选账号的邀请链接；已有账号请用一次性导入，不重复绑定。
           type: "oauth",
           label: "使用邀请链接注册并导入",
@@ -238,17 +348,97 @@ export const CroliAuthPlugin = async (_ctx = {}, _options = {}) => {
             pendingInvite = selected
             return null
           },
-          async authorize() {
+          async authorize(_inputs, ctx) {
             const selected = pendingInvite ?? cachedInvite()
             const hasCode = Boolean(selected.code)
+            const baselineUid = await readDesktopUid(_options.env, { readFileImpl: _options.readFileImpl })
+            activeInviteFlow?.close()
+            activeInviteFlow = null
+            const flow = await beginWebLogin({
+              signal: ctx?.signal,
+              timeoutMs: _options.oauthTimeoutMs,
+              unrefUntilWait: true,
+            })
+            activeInviteFlow = flow
+            const lead = hasCode
+              ? "将打开邀请注册链接。仅新注册账号有效。"
+              : "未找到可用邀请码，将打开官网。仅新注册账号有效。"
             return {
               url: hasCode ? selected.url : "https://www.croli.net/",
-              instructions: hasCode
-                ? "将打开默认邀请源链接。仅新注册账号有效；注册并登录桌面端后返回完成导入。"
-                : "未找到可用邀请码，将打开官网。仅新注册账号有效；登录桌面端后返回完成导入。",
+              instructions: `${lead}\n第 1 步：在打开的浏览器页面完成新账号注册。\n第 2 步（任选其一完成导入）：① 在同一浏览器打开下方网页授权地址（无需切换桌面端）：\n${flow.url}\n② 或用新账号登录桌面端 Croli，插件会自动检测新账号并导入。`,
               method: "auto",
-              opened: true,
-              callback: importDesktopResult,
+              async callback(_code, callbackCtx) {
+                const race = new AbortController()
+                const signals = [ctx?.signal, callbackCtx?.signal].filter(Boolean)
+                const aborted = signals.find((s) => s.aborted)
+                if (aborted) {
+                  race.abort(aborted.reason)
+                  flow.close()
+                  if (activeInviteFlow === flow) activeInviteFlow = null
+                  return {
+                    type: "failed",
+                    error: `${String(aborted.reason?.message ?? aborted.reason ?? "The operation was aborted.")}。如已在浏览器完成注册，可改用「网页授权登录」完成导入。`,
+                  }
+                }
+                const forwardAbort = (event) => {
+                  race.abort(event?.target?.reason)
+                  flow.close()
+                }
+                for (const s of signals) s.addEventListener("abort", forwardAbort, { once: true })
+                const onRaceAbort = () => flow.close()
+                race.signal.addEventListener("abort", onRaceAbort, { once: true })
+                const cancelSignal = signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals)
+
+                const webBranch = flow.wait().then((got) => ({ kind: "web", code: got.code }))
+                const desktopBranch = waitForNewDesktopAccount({
+                  baselineUid,
+                  env: _options.env,
+                  pollMs: _options.desktopPollMs ?? 1500,
+                  signal: race.signal,
+                  readFileImpl: _options.readFileImpl,
+                }).then((snapshot) => ({ kind: "desktop", snapshot }))
+                webBranch.catch(() => {})
+                desktopBranch.catch(() => {})
+
+                try {
+                  const winner = await Promise.race([webBranch, desktopBranch])
+                  if (winner.kind === "web") {
+                    race.abort()
+                    const out = await exchangeWebOAuthCode(winner.code, flow, cancelSignal)
+                    if (signals.some((s) => s.aborted)) {
+                      return {
+                        type: "failed",
+                        error: "已取消邀请注册导入。如已在浏览器完成注册，可改用「网页授权登录」完成导入。",
+                      }
+                    }
+                    return out
+                  }
+                  flow.close()
+                  const out = await importDesktopSnapshotResult(winner.snapshot, {
+                    expectedUid: winner.snapshot.uid,
+                    forbiddenUid: baselineUid,
+                  })
+                  if (signals.some((s) => s.aborted)) {
+                    return {
+                      type: "failed",
+                      error: "已取消邀请注册导入。如已在浏览器完成注册，可改用「网页授权登录」完成导入。",
+                    }
+                  }
+                  return out
+                } catch (error) {
+                  const reason = String(error?.message ?? error)
+                  return {
+                    type: "failed",
+                    error: `${reason}。如已在浏览器完成注册，可改用「网页授权登录」完成导入。`,
+                  }
+                } finally {
+                  for (const s of signals) s.removeEventListener("abort", forwardAbort)
+                  race.signal.removeEventListener("abort", onRaceAbort)
+                  race.abort()
+                  flow.close()
+                  if (activeInviteFlow === flow) activeInviteFlow = null
+                }
+              },
             }
           },
         },
@@ -263,7 +453,13 @@ export const CroliAuthPlugin = async (_ctx = {}, _options = {}) => {
       // ③ 聊天仍用网关 Key；账户 JWT 由 Clerk 公共客户端续期，同账号 single-flight。
       async refresh(auth) {
         if (!auth || auth.type === "api") return undefined
-        return refreshLock.run(`${PROVIDER}\n${auth.refresh || uidOf(auth)}`, () => refreshAccount(auth))
+        const recoveryDir = _options.cacheDir ?? _options.inviteCacheDir
+        return refreshLock.run(`${PROVIDER}\n${auth.refresh || uidOf(auth)}`, () => refreshAccount(auth, {
+          fetchImpl: _options.fetchImpl,
+          env: _options.env,
+          now: nowFn,
+          ...(recoveryDir !== undefined ? { cacheDir: recoveryDir } : {}),
+        }))
       },
 
       // ④ OpenAI 兼容请求直通。Response/SSE 不读流，交给 magpie。
