@@ -86,9 +86,13 @@ magpie plugin add github:qaz139688/magpie-croli
 4. **手动粘贴**：选择「Croli 网关 API Key」，粘贴 `csk_...`。
 
 **前提**：调用免费模型需要有效的 Croli 设备签名。
-- 桌面端已登录过 Croli 时，插件优先复用系统凭据存储里的官方客户端设备私钥，不额外占用设备位。
-- 在无桌面 Linux VPS / Docker 容器环境，或未登录过桌面端的网页授权账号下，插件会使用账号的 Clerk JWT 自动按官方协议（`/relay/api/device/challenge` + `/relay/api/device/register`）为该账号注册一把独立的 P-256 插件设备私钥并缓存在 `~/.cache/magpie/croli-plugin-devices.json`（按 `uid` 隔离，`0600` 权限）。
-- 纯 API Key 模式（无 Clerk JWT）在无桌面环境也可通过 `CROLI_DEVICE_KEY`、`CROLI_DEVICE_KEY_FILE` 或同步 `~/.cache/magpie/croli-device-key.json` 提供已注册设备私钥。
+
+- **默认每个账号一台独立「机器」**：网关的 `machineHash` 是全机共享的身份维度，官方客户端那台设备在同一台机器上绑过几个账号就会撞 `device_account_limit`（「本机使用免费模型的账号过多」）。插件因此默认按账号注册（或复用）自己的 P-256 插件设备，`machineHash` 带每设备随机盐 —— 一个账号一台「机器」，互不牵连。私钥存 `~/.cache/magpie/croli-plugin-devices.json`（按 `uid` 隔离，`0600`）。
+- `CROLI_PREFER_PLUGIN_DEVICE=0` 回到旧行为：先复用系统凭据存储里的官方客户端设备私钥，只在被 403 拒签时回退注册。
+- `CROLI_FORCE_NEW_DEVICE=1`：每次解析都作废旧设备、注册一把全新的机器身份，用来摆脱已经被风控记住的那一台。
+- 纯 API Key 模式（无 Clerk JWT）无法注册插件设备，仍读本机官方设备私钥：`CROLI_DEVICE_KEY`、`CROLI_DEVICE_KEY_FILE` 或 `~/.cache/magpie/croli-device-key.json`。
+- 在无桌面 Linux VPS / Docker 容器环境下同样会自动按官方协议（`/relay/api/device/challenge` + `/relay/api/device/register`）注册并缓存，不需要 `libsecret-tools` 或桌面端。
+- 账号级封禁（上游 `403 User has been banned`）与设备无关：插件把它降级成模型级 `404`（`type: croli_account_banned`），让渠道组落到下一个供应商；换设备、重签、换 IP 都救不回来，只能换账号。
 
 ### 设备私钥在哪
 

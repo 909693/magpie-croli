@@ -554,7 +554,7 @@ test("forwardRequest / fetchLiveModels 在无头 Linux 自动注册设备；本�
     assert.equal(registerCount, 1)
     assert.equal(seenIds[0], seenIds[1])
 
-    // ② 存在桌面设备缓存，但网关以 x-croli-device-auth 拒绝该账号 → 自动注册该账号插件设备并重试一次成功
+    // ② 显式关掉「插件设备优先」后，存在桌面设备缓存但网关以 x-croli-device-auth 拒绝该账号 → 自动注册该账号插件设备并重试一次成功
     resetDeviceIdentityCache()
     const desktopId = makeIdentity()
     writeFileSync(cacheFile, JSON.stringify({ pkcs8: desktopId.pkcs8, deviceId: desktopId.deviceId }))
@@ -586,7 +586,7 @@ test("forwardRequest / fetchLiveModels 在无头 Linux 自动注册设备；本�
     const fallbackRes = await forwardRequest(`${BASE}/chat/completions`, { method: "POST", body: JSON.stringify({ model: "DeepSeek-V4.1-Flash", messages: [] }) }, auth2, {
       fetchImpl: fallbackFetch,
       platform: "linux",
-      env: {},
+      env: { CROLI_PREFER_PLUGIN_DEVICE: "0" },
       cacheFile,
       storeFile: storeFile2,
     })
@@ -596,7 +596,7 @@ test("forwardRequest / fetchLiveModels 在无头 Linux 自动注册设备；本�
     assert.equal(chatDeviceIds[0], desktopId.deviceId)
     assert.notEqual(chatDeviceIds[1], desktopId.deviceId)
 
-    // ③ 上游返回 403 User has been banned（无 x-croli-device-auth，非 CLIENT_GATE）→ 原样返回 403，不误触发设备注册
+    // ③ 上游返回 403 User has been banned（无 x-croli-device-auth，非 CLIENT_GATE）→ 降级为模型级 404，不误触发设备注册
     resetDeviceIdentityCache()
     const storeFile3 = join(dir, "plugin-devices-3.json")
     const auth3 = {
@@ -608,7 +608,7 @@ test("forwardRequest / fetchLiveModels 在无头 Linux 自动注册设备；本�
     let reg3 = 0
     const bannedRes = await forwardRequest(`${BASE}/chat/completions`, { method: "POST", body: "{}" }, auth3, {
       platform: "linux",
-      env: {},
+      env: { CROLI_PREFER_PLUGIN_DEVICE: "0" },
       cacheFile,
       storeFile: storeFile3,
       fetchImpl: async (url) => {
@@ -619,7 +619,10 @@ test("forwardRequest / fetchLiveModels 在无头 Linux 自动注册设备；本�
         return jsonResp({ error: { message: "User has been banned", type: "new_api_error" } }, 403)
       },
     })
-    assert.equal(bannedRes.status, 403)
+    assert.equal(bannedRes.status, 404)
+    const bannedBody = await bannedRes.json()
+    assert.equal(bannedBody.error.code, "model_not_found")
+    assert.equal(bannedBody.error.type, "croli_account_banned")
     assert.equal(reg3, 0)
   } finally {
     resetDeviceIdentityCache()
@@ -669,6 +672,57 @@ test("网页授权登录在首次 relay/search 返回 404 时自动注册插件�
     assert.equal(result.access, "csk_after_register")
     assert.equal(registered, true)
     assert.equal(relayAttempts, 2)
+  } finally {
+    resetDeviceIdentityCache()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("默认优先按账号隔离的插件设备：不发送本机官方设备身份，每个账号的 machineHash 互相独立", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "croli-plugin-device-default-"))
+  const cacheFile = join(dir, "desktop-device.json")
+  const storeFile = join(dir, "plugin-devices.json")
+  const desktopId = makeIdentity()
+  writeFileSync(cacheFile, JSON.stringify({ pkcs8: desktopId.pkcs8, deviceId: desktopId.deviceId }))
+  const sentIds = []
+  const machineHashes = []
+  const fetchImpl = async (url, init) => {
+    if (url === DEVICE_CHALLENGE_URL) return jsonResp({ challenge: "c_default" })
+    if (url === DEVICE_REGISTER_URL) {
+      const payload = JSON.parse(init.body)
+      machineHashes.push(payload.machineHash)
+      return jsonResp({ success: true, deviceId: payload.deviceId })
+    }
+    if (url === `${BASE}/chat/completions`) {
+      sentIds.push(init.headers["x-croli-device-id"])
+      return jsonResp({ choices: [{ message: { content: "ok" } }] })
+    }
+    throw new Error(`unexpected ${url}`)
+  }
+  try {
+    resetDeviceIdentityCache()
+    for (const uid of ["user_default_A", "user_default_B"]) {
+      const auth = {
+        type: "oauth",
+        access: `csk_${uid}`,
+        uid,
+        metadata: { userId: uid, croliAccessToken: fakeJwt({ sub: uid, exp: 2_000_000_000 }) },
+      }
+      const res = await forwardRequest(`${BASE}/chat/completions`, { method: "POST", body: "{}" }, auth, {
+        fetchImpl,
+        platform: "linux",
+        env: {},
+        cacheFile,
+        storeFile,
+      })
+      assert.equal(res.status, 200)
+    }
+    assert.equal(sentIds.length, 2)
+    assert.ok(sentIds.every((id) => id !== desktopId.deviceId), "默认不能把本机官方设备身份发出去")
+    assert.notEqual(sentIds[0], sentIds[1])
+    assert.equal(machineHashes.length, 2)
+    assert.match(machineHashes[0], /^[0-9a-f]{64}$/)
+    assert.notEqual(machineHashes[0], machineHashes[1], "每个账号必须是一台独立的“机器”")
   } finally {
     resetDeviceIdentityCache()
     rmSync(dir, { recursive: true, force: true })
