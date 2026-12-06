@@ -711,13 +711,22 @@ export async function resolveDeviceIdentity(auth, {
   }
 
   if (uid && accessToken) {
-    return ensureRegisteredPluginDevice(uid, accessToken, {
-      fetchImpl,
-      env,
-      storeFile,
-      forceNew: forceRegister,
-      timeoutMs,
-    })
+    try {
+      return await ensureRegisteredPluginDevice(uid, accessToken, {
+        fetchImpl,
+        env,
+        storeFile,
+        forceNew: forceRegister,
+        timeoutMs,
+      })
+    } catch (error) {
+      // 注册失败（账号 JWT 过期 / 网络故障 / 服务端拒签）不能把整次请求打死。
+      // 本机还有官方设备时先用它签名，让上游给出真实结论（401 由宿主去续期，
+      // 403 由 status.mjs 分成「账号封禁 / 设备门槛」）；没有才把原错误抛上去。
+      const local = loadDeviceIdentity({ cacheFile, exec, env, platform })
+      if (local) return { ...local, source: "local" }
+      throw error
+    }
   }
 
   return null
