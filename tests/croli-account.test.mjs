@@ -481,7 +481,7 @@ test("续期只读识别大写 Croli/auth.json（不写回官方文件，不新�
     await mkdir(upperDir, { recursive: true })
     await writeFile(file, originalDesktop)
     const result = await refreshAccount(account(), {
-      env: { XDG_CONFIG_HOME: xdgDir },
+      env: { HOME: dir, XDG_CONFIG_HOME: xdgDir },
       cacheDir,
       now: () => now,
       fetchImpl: async (url) => {

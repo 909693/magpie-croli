@@ -5,9 +5,9 @@ import { join } from "node:path"
 
 import { rawCredentialOf } from "./credential.mjs"
 import { CODES, OFFICIAL_UA, errorResponse, errorText, readBody } from "./http.mjs"
-import { deviceSignHeaders } from "./device-sign.mjs"
+import { deviceSignHeaders, resolveDeviceIdentity } from "./device-sign.mjs"
 import { ensureStreamUsage, rewriteJsonBody, stripModelPrefix } from "./request-rewrite.mjs"
-import { rewriteRefusal } from "./status.mjs"
+import { isClientGate, rewriteRefusal } from "./status.mjs"
 
 export const PROVIDER = "croli"
 export const BASE = "https://ds.croli.net/v1"
@@ -92,7 +92,10 @@ async function fetchJson(url, { key, fetchImpl = fetch, timeoutMs = 30_000, meth
   const data = await readBody(response)
   if (!response.ok) {
     const message = errorText(data) || `Croli 接口返回 HTTP ${response.status}`
-    throw fail(message, response.status, data?.error?.code || data?.code || (response.status === 401 ? CODES.sessionExpired : CODES.upstreamError))
+    const err = fail(message, response.status, data?.error?.code || data?.code || (response.status === 401 ? CODES.sessionExpired : CODES.upstreamError))
+    const deviceAuth = response.headers?.get?.("x-croli-device-auth")
+    if (deviceAuth) err.deviceAuth = deviceAuth
+    throw err
   }
   if (!data || typeof data !== "object" || Array.isArray(data) || data._text) {
     throw fail("Croli 接口没有返回有效 JSON", 502, CODES.upstreamError)
@@ -100,15 +103,44 @@ async function fetchJson(url, { key, fetchImpl = fetch, timeoutMs = 30_000, meth
   return data
 }
 
-export async function fetchLiveModels(auth, { fetchImpl = fetch, deviceIdentity } = {}) {
+export async function fetchLiveModels(auth, { fetchImpl = fetch, deviceIdentity, env, platform, cacheFile, storeFile, exec } = {}) {
   const key = assertKey(auth)
   const url = `${BASE}/models`
-  const data = await fetchJson(url, {
+  let resolvedIdentity = await resolveDeviceIdentity(auth, {
+    identity: deviceIdentity,
+    fetchImpl,
+    env,
+    platform,
+    cacheFile,
+    storeFile,
+    exec,
+  })
+  const requestModels = (identity) => fetchJson(url, {
     key,
     fetchImpl,
     // /v1/models 也走设备门槛：不签名会被上游当成旧客户端直接 403（access_denied）。
-    extraHeaders: deviceSignHeaders({ sk: key, method: "GET", url, body: null, identity: deviceIdentity }),
+    extraHeaders: deviceSignHeaders({ sk: key, method: "GET", url, body: null, identity, platform }),
   })
+  let data
+  try {
+    data = await requestModels(resolvedIdentity)
+  } catch (error) {
+    const deviceRejected = error?.status === 403 && (Boolean(error?.deviceAuth) || isClientGate(error?.message))
+    if (deviceRejected && deviceIdentity === undefined && resolvedIdentity?.source === "local" && auth?.metadata?.croliAccessToken) {
+      resolvedIdentity = await resolveDeviceIdentity(auth, {
+        fetchImpl,
+        env,
+        platform,
+        cacheFile,
+        storeFile,
+        exec,
+        preferPluginDevice: true,
+      })
+      data = await requestModels(resolvedIdentity)
+    } else {
+      throw error
+    }
+  }
   if (!Array.isArray(data.data)) throw fail("Croli /models 缺少 data 数组", 502, CODES.upstreamError)
   const present = new Set(data.data.map((row) => row?.id).filter(Boolean))
   return MODEL_SPECS.filter((spec) => present.has(spec.id)).map((spec) => ({ id: spec.id, name: spec.name }))
@@ -282,7 +314,7 @@ function gatewayUrl(input) {
 }
 
 /** 只改鉴权、模型前缀和 stream usage；messages/system/tools 保持原样。 */
-export async function forwardRequest(input, init, auth, { fetchImpl = fetch, includeUsage = true, deviceIdentity } = {}) {
+export async function forwardRequest(input, init, auth, { fetchImpl = fetch, includeUsage = true, deviceIdentity, env, platform, cacheFile, storeFile, exec } = {}) {
   let key
   let url
   try {
@@ -311,21 +343,59 @@ export async function forwardRequest(input, init, auth, { fetchImpl = fetch, inc
   }
 
   const method = init?.method ?? request?.method ?? "POST"
+  let resolvedIdentity
   try {
-    // deviceIdentity 只给测试注入固定密钥用；生产路径留空，由本机凭据管理器读取。
-    Object.assign(headers, deviceSignHeaders({ sk: key, method, url, body: body ?? null, identity: deviceIdentity }))
+    // deviceIdentity 只给测试注入固定密钥用；生产路径优先本机凭据，无桌面环境自动为当前账号注册插件设备。
+    resolvedIdentity = await resolveDeviceIdentity(auth, {
+      identity: deviceIdentity,
+      fetchImpl,
+      env,
+      platform,
+      cacheFile,
+      storeFile,
+      exec,
+    })
+    Object.assign(headers, deviceSignHeaders({ sk: key, method, url, body: body ?? null, identity: resolvedIdentity, platform }))
   } catch (error) {
-    return errorResponse(error?.message ?? String(error), 400, CODES.invalidRequest)
+    return errorResponse(error?.message ?? String(error), error?.status || 400, error?.code || CODES.invalidRequest)
   }
 
+  const sendRequest = (reqHeaders) => fetchImpl(url, {
+    method,
+    headers: reqHeaders,
+    body,
+    signal: init?.signal ?? request?.signal ?? AbortSignal.timeout(300_000),
+    redirect: "error",
+  })
+
   try {
-    const response = await fetchImpl(url, {
-      method,
-      headers,
-      body,
-      signal: init?.signal ?? request?.signal ?? AbortSignal.timeout(300_000),
-      redirect: "error",
-    })
+    let response = await sendRequest(headers)
+    if (response.status === 403 && deviceIdentity === undefined && resolvedIdentity?.source === "local" && auth?.metadata?.croliAccessToken) {
+      const deviceAuth = response.headers?.get?.("x-croli-device-auth") || ""
+      const bodyText = deviceAuth ? "" : await response.clone().text().catch(() => "")
+      if (deviceAuth || isClientGate(bodyText)) {
+        try {
+          const pluginIdentity = await resolveDeviceIdentity(auth, {
+            fetchImpl,
+            env,
+            platform,
+            cacheFile,
+            storeFile,
+            exec,
+            preferPluginDevice: true,
+          })
+          if (pluginIdentity) {
+            const retryHeaders = {
+              ...headers,
+              ...deviceSignHeaders({ sk: key, method, url, body: body ?? null, identity: pluginIdentity, platform }),
+            }
+            response = await sendRequest(retryHeaders)
+          }
+        } catch (error) {
+          return errorResponse(error?.message ?? String(error), error?.status || 400, error?.code || CODES.invalidRequest)
+        }
+      }
+    }
     return rewriteRefusal(response)
   } catch (error) {
     const timeout = error?.name === "TimeoutError" || error?.name === "AbortError"

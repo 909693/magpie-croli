@@ -38,6 +38,7 @@ import {
   readDesktopUid,
   waitForNewDesktopAccount,
 } from "./src/web-login.mjs"
+import { ensureRegisteredPluginDevice } from "./src/device-sign.mjs"
 
 const PROVIDER_NAME = "Croli 免费模型 Croli Free Models"
 const SDK = "@ai-sdk/openai-compatible"
@@ -198,7 +199,23 @@ export const CroliAuthPlugin = async (_ctx = {}, _options = {}) => {
     })
     const uid = String(jwtPayload(tokens.accessToken).sub || "").trim()
     if (!uid) return { type: "failed", error: "Clerk 令牌缺少用户标识（sub）" }
-    const relay = await exchangeRelayKey(tokens.accessToken, { fetchImpl: _options.fetchImpl })
+    const deviceEnv = _options.env ?? process.env
+    let relay
+    try {
+      relay = await exchangeRelayKey(tokens.accessToken, { fetchImpl: _options.fetchImpl })
+    } catch (error) {
+      // 从未在桌面端登录过的新账号可能因未绑定设备而暂时拿不到 csk_：先自动注册插件设备再重试一次。
+      if ((error?.status === 403 || error?.status === 404) && deviceEnv?.CROLI_DEVICE_KEY_DISABLE !== "1") {
+        await ensureRegisteredPluginDevice(uid, tokens.accessToken, {
+          fetchImpl: _options.fetchImpl,
+          env: deviceEnv,
+          storeFile: _options.deviceStoreFile,
+        })
+        relay = await exchangeRelayKey(tokens.accessToken, { fetchImpl: _options.fetchImpl })
+      } else {
+        throw error
+      }
+    }
     const expiresAt = nowFn() + tokens.expiresIn * 1000
     return {
       type: "success",
@@ -475,6 +492,11 @@ export const CroliAuthPlugin = async (_ctx = {}, _options = {}) => {
             const fresh = await getAuth()
             const response = await forwardRequest(input, init, fresh, {
               includeUsage: option("stream-usage", true),
+              fetchImpl: _options.fetchImpl,
+              deviceIdentity: _options.deviceIdentity,
+              env: _options.env,
+              cacheFile: _options.deviceCacheFile,
+              storeFile: _options.deviceStoreFile,
             })
             if (!option("auto-checkin", true) || !fresh?.metadata?.croliAccessToken) return response
             let model = ""
@@ -587,7 +609,13 @@ export const CroliAuthPlugin = async (_ctx = {}, _options = {}) => {
         const fallback = staticModels()
         if (!gatewayKeyOf(auth)) return fallback
         try {
-          const live = await fetchLiveModels(auth, { deviceIdentity: _options.deviceIdentity })
+          const live = await fetchLiveModels(auth, {
+            fetchImpl: _options.fetchImpl,
+            deviceIdentity: _options.deviceIdentity,
+            env: _options.env,
+            cacheFile: _options.deviceCacheFile,
+            storeFile: _options.deviceStoreFile,
+          })
           const out = {}
           for (const model of live) out[model.id] = { ...fallback[model.id], ...model }
           return out

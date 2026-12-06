@@ -85,8 +85,10 @@ magpie plugin add github:qaz139688/magpie-croli
 3. **邀请注册**：选择「使用邀请链接注册并导入」，在 `inviteSource` 下拉中选择最新账号、指定账号或手动邀请码；默认首选账号并记住选择，仅新注册账号有效。插件会自动打开邀请页，完成注册后可在同一浏览器打开指引里的网页授权地址直接导入新账号（或登录桌面端等待自动检测新号），不会再误导入旧账号。
 4. **手动粘贴**：选择「Croli 网关 API Key」，粘贴 `csk_...`。
 
-**前提**：调用免费模型需要本机安装并登录过一次 Croli 官方客户端（由它向系统凭据存储注册设备私钥）。第 2 条网页授权登录本身不要求本机客户端里先登录该账号（适合多号、无浏览器或容器环境获取账号凭证），但发往网关的聊天/目录请求仍需本机存在已注册的设备私钥。
-换机器、重装系统或在客户端里移除设备后，重新登录一次 Croli 即可；插件本身不需要客户端进程常驻。
+**前提**：调用免费模型需要有效的 Croli 设备签名。
+- 桌面端已登录过 Croli 时，插件优先复用系统凭据存储里的官方客户端设备私钥，不额外占用设备位。
+- 在无桌面 Linux VPS / Docker 容器环境，或未登录过桌面端的网页授权账号下，插件会使用账号的 Clerk JWT 自动按官方协议（`/relay/api/device/challenge` + `/relay/api/device/register`）为该账号注册一把独立的 P-256 插件设备私钥并缓存在 `~/.cache/magpie/croli-plugin-devices.json`（按 `uid` 隔离，`0600` 权限）。
+- 纯 API Key 模式（无 Clerk JWT）在无桌面环境也可通过 `CROLI_DEVICE_KEY`、`CROLI_DEVICE_KEY_FILE` 或同步 `~/.cache/magpie/croli-device-key.json` 提供已注册设备私钥。
 
 ### 设备私钥在哪
 
@@ -96,10 +98,11 @@ magpie plugin add github:qaz139688/magpie-croli
 | macOS | 登录钥匙串（`service=croli`，`account=secret:free-device-key`，回退 `free-device-key`） | `security find-generic-password` |
 | Linux | Secret Service（gnome-keyring / KWallet，`service=croli`，`username=secret:free-device-key`） | `secret-tool lookup` |
 
-**Linux / macOS 排障**：
-- Linux 上 `secret-tool` 属于 `libsecret-tools`（如 `apt install libsecret-tools`），且需已解锁的 Secret Service 钥匙串与 `DBUS_SESSION_BUS_ADDRESS`；自检可用 `secret-tool lookup service croli username secret:free-device-key | head -c 20`（输出以 `M` 开头即成功）。
+**Linux / macOS / 无桌面排障**：
+- Linux 桌面若想复用官方客户端私钥，`secret-tool` 属于 `libsecret-tools`（如 `apt install libsecret-tools`），且需已解锁的 Secret Service 钥匙串与 `DBUS_SESSION_BUS_ADDRESS`；自检可用 `secret-tool lookup service croli username secret:free-device-key | head -c 20`（输出以 `M` 开头即成功）。
+- 无桌面 Linux 服务器 / 容器环境无需安装 `libsecret-tools` 或桌面端：使用「网页授权登录」后插件会自动注册并持久化该账号的插件设备私钥；如使用纯 API Key 模式，可设置 `CROLI_DEVICE_KEY` / `CROLI_DEVICE_KEY_FILE` 或复制 `~/.cache/magpie/croli-device-key.json`。
 - macOS 首次读取钥匙串时若弹窗询问权限，请点击「允许 / 始终允许」访问 `croli` 条目。
-- 无法自己生成 P-256 私钥冒充设备：服务端校验设备公钥是否已由官方客户端注册，未注册密钥会被拒。
+- 单个 Croli 账号最多绑定 3 台设备；若报 `account_device_limit`，请在 Croli 设置里移除一台旧设备后重试。
 
 也可使用命令行进入登录流程：
 

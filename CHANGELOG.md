@@ -1,5 +1,17 @@
 # 更新记录
 
+## 0.1.13 — 2026-12-06
+
+**支持无桌面 Linux / 容器环境自动注册插件设备与环境变量设备私钥，修复多账号设备拒签**
+
+- **无头环境自动注册插件设备（`src/device-sign.mjs`、`src/croli.mjs`、`index.mjs`）**：
+  - 当机器未安装 Croli 桌面端或缺少 `libsecret-tools`（`secret-tool`）/ 解锁钥匙串时，只要账号带有网页授权或导入的 Clerk JWT，插件会按官方客户端协议自动调用 `POST /relay/api/device/challenge` 与 `POST /relay/api/device/register` 为当前账号注册一把独立的 ECDSA P-256 插件设备私钥，并按 `uid` 散列隔离持久化到 `~/.cache/magpie/croli-plugin-devices.json`（权限 `0600`，并发单飞）。
+  - 优先复用本机桌面端已注册设备（不额外占设备位）；当多账号场景下本机设备被网关返回 `403`（含 `x-croli-device-auth` 或客户端门禁文案）拒绝时，自动为该账号注册独立插件设备并重试一次；普通账号封禁 `403`（如 `User has been banned`）不误触发重试。
+  - 网页授权登录（`methods[1]`）中若全新账号因未绑定设备导致首次 `/relay/api/relay/search` 返回 403/404，自动注册插件设备后重试换取 `csk_`。
+- **环境变量注入设备私钥**：`loadDeviceIdentity()` / `resolveDeviceIdentity()` 新增 `CROLI_DEVICE_KEY`（支持 PKCS#8 base64 / PEM / JSON）与 `CROLI_DEVICE_KEY_FILE`（以及 `CROLI_DEVICE_STORE` 自定义插件设备存储路径），纯 API Key 模式在无桌面 Linux / 容器中也可直接提供已注册私钥。
+- **错误提示优化**：缺设备凭据的 400 提示补充无桌面/容器环境的两种解决路径（改用网页授权自动注册，或设置 `CROLI_DEVICE_KEY` / `CROLI_DEVICE_KEY_FILE` / `~/.cache/magpie/croli-device-key.json`）。
+- **测试隔离修复**：修复 `tests/croli-account.test.mjs` 在已安装 Croli 桌面端的 macOS 上未隔离 `HOME` 导致读取本机 `~/Library/Application Support/Croli/auth.json` 的问题；`tests/device-sign.test.mjs` 补齐环境变量私钥、自动注册、单飞、403 回退、封禁不误重试与错误码映射回归用例。
+
 ## 0.1.12 — 2026-12-03
 
 **补齐 macOS / Linux 登录态与设备私钥读取，新增网页授权登录并修复邀请注册导入**

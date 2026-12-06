@@ -14,7 +14,7 @@ DSH / 其他 OpenAI 客户端
 
 - `index.mjs`：只负责装配 config/auth/models/usage/checkin/chat.headers。
 - `src/croli.mjs`：网关目录、一次性导入（含跨平台 `Croli/auth.json` 候选路径）、额度读取和请求转发。
-- `src/device-sign.mjs`：跨平台设备私钥读取（Windows 凭据管理器 / macOS 登录钥匙串 / Linux `secret-tool`）与网关请求签名。
+- `src/device-sign.mjs`：跨平台设备私钥读取（环境变量 `CROLI_DEVICE_KEY` / `CROLI_DEVICE_KEY_FILE`、Windows 凭据管理器 / macOS 登录钥匙串 / Linux `secret-tool`）、无桌面环境自动插件设备注册（`POST /relay/api/device/challenge` + `/relay/api/device/register`，按 `uid` 隔离保存于 `~/.cache/magpie/croli-plugin-devices.json`）与网关请求签名。
 - `src/web-login.mjs`：Clerk OAuth 2.0 + PKCE 网页授权登录与本机新账号切换检测。
 - `src/croli-account.mjs`：Clerk 续期、每日任务、真实对话完成上报与邀请缓存。
 - `scripts/verify-live.mjs`：只接受环境变量中的 Key，独立验证各模型的流式请求。
