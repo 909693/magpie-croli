@@ -728,3 +728,46 @@ test("默认优先按账号隔离的插件设备：不发送本机官方设备�
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test("插件设备注册失败（账号 JWT 过期）时回退本机官方设备签名，不把整次请求打死", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "croli-plugin-device-fallback-"))
+  const cacheFile = join(dir, "desktop-device.json")
+  const storeFile = join(dir, "plugin-devices.json")
+  const desktopId = makeIdentity()
+  writeFileSync(cacheFile, JSON.stringify({ pkcs8: desktopId.pkcs8, deviceId: desktopId.deviceId }))
+  const sentIds = []
+  let challengeCalls = 0
+  const fetchImpl = async (url, init) => {
+    if (url === DEVICE_CHALLENGE_URL) {
+      challengeCalls += 1
+      return jsonResp({ error: { code: "unauthenticated", message: "unauthenticated" } }, 401)
+    }
+    if (url === `${BASE}/chat/completions`) {
+      sentIds.push(init.headers["x-croli-device-id"])
+      return jsonResp({ choices: [{ message: { content: "still works" } }] })
+    }
+    throw new Error(`unexpected ${url}`)
+  }
+  try {
+    resetDeviceIdentityCache()
+    const auth = {
+      type: "oauth",
+      access: "csk_stale_jwt",
+      uid: "user_stale_jwt",
+      metadata: { userId: "user_stale_jwt", croliAccessToken: fakeJwt({ sub: "user_stale_jwt", exp: 2_000_000_000 }) },
+    }
+    const res = await forwardRequest(`${BASE}/chat/completions`, { method: "POST", body: "{}" }, auth, {
+      fetchImpl,
+      platform: "linux",
+      env: {},
+      cacheFile,
+      storeFile,
+    })
+    assert.equal(res.status, 200)
+    assert.equal(challengeCalls, 1)
+    assert.deepEqual(sentIds, [desktopId.deviceId], "注册失败后用本机官方设备签名")
+  } finally {
+    resetDeviceIdentityCache()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
