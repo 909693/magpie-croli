@@ -34,6 +34,21 @@ export const CLIENT_GATE_MESSAGE =
   "Croli 拒绝了本机设备签名：本机没有可用的 Croli 设备凭据（未安装/未登录官方客户端，或设备已被移除）。" +
   "这不是网关 Key 失效，不用重新登录 magpie；在 Croli 客户端里重新登录后重试即可。"
 
+/**
+ * 免费池的账号级封禁：new-api 的 `403 User has been banned`。
+ *
+ * 与设备签名、网关卡 Key 失效都无关 —— 换设备、重签、换 IP 都救不回来，只能换账号。
+ * 识别它只为把语义说清并降级成模型级错误，让渠道组落到下一个供应商，
+ * 而不是让宿主把整个 croli 供应商判死。
+ */
+const ACCOUNT_BANNED =
+  /user\s+has\s+been\s+banned|account\s+(?:is\s+|has\s+been\s+)?(?:banned|suspended|disabled)|(?:账号|帐户)[^。．!！\n]{0,8}(?:被封禁|已封禁|禁用|停用)/i
+
+/** 命中账号封禁时给宿主和用户看的话 */
+export const ACCOUNT_BANNED_MESSAGE =
+  "Croli 免费池把这个 Croli 账号封了（上游 403 User has been banned）。" +
+  "这不是设备签名或网关 Key 失效，换设备重签也无效；换一个 Croli 账号「网页授权登录」导入，或让渠道组落到下一个供应商。"
+
 /** 只有明确指出频率或请求数限制时才判定为限流 */
 const RATE_LIMIT = /每分钟|每秒|一分钟内|频率限制|请求(?:数|频率)限制|rate.?limit|too many requests|per\s+(?:second|sec|minute|min)\b|\b[rt]p[ms]\b|throttl/i
 
@@ -64,6 +79,11 @@ export function isChannelDown(text) {
 /** 这条错误文案是不是 Croli 的官方客户端门槛 */
 export function isClientGate(text) {
   return CLIENT_GATE.test(String(text ?? ""))
+}
+
+/** 这条错误文案是不是免费池的账号级封禁（换设备无效，只能换账号） */
+export function isAccountBanned(text) {
+  return ACCOUNT_BANNED.test(String(text ?? ""))
 }
 
 /** 这条错误文案是不是模型未提供服务 */
@@ -121,18 +141,10 @@ const REASON = {
  * （403 的客户端门槛由 rewriteRefusal 在更前面处理。）
  */
 /**
- * 客户端门槛是 403，但语义是「这些模型对第三方客户端不可用」，不是登录失效。
- * 用 404 交给宿主：只影响这一次模型请求，账号和其他模型不受牵连。
+ * 把一次 403 降级成模型级 404：只影响这一次模型请求，账号和其他模型不受牵连，
+ * 渠道组也能落到下一个供应商。原响应只读 clone，正文仍可读。
  */
-async function clientGateResponse(res) {
-  let text
-  try {
-    text = await res.clone().text()
-  } catch {
-    return res
-  }
-  if (!isClientGate(text)) return res
-
+function modelUnavailableResponse(res, text, { type, vendorCode, message }) {
   const headers = new Headers(res.headers)
   headers.delete("content-length")
   headers.delete("content-encoding")
@@ -142,13 +154,41 @@ async function clientGateResponse(res) {
     error: {
       // 词表内只有 model_not_found 能表达「这个模型对你不可用」（404 语义，R4）
       code: "model_not_found",
-      type: "croli_device_gate",
-      vendorCode: "access_denied",
-      message: CLIENT_GATE_MESSAGE,
+      type,
+      vendorCode,
+      message,
       upstream: upstreamText(text, res.status),
     },
   })
   return new Response(body, { status: 404, statusText: REASON[404], headers })
+}
+
+/**
+ * 403 有三种完全不同的原因，必须分开处理：
+ * - 账号被封（`User has been banned`）：换设备、重签、换 IP 都无效，只能换账号
+ * - 客户端门槛（设备签名不被接受）：重签或换设备可解
+ * - 真登录失效：原样返回，让宿主去重新登录
+ */
+async function forbiddenResponse(res) {
+  let text
+  try {
+    text = await res.clone().text()
+  } catch {
+    return res
+  }
+  if (isAccountBanned(text)) {
+    return modelUnavailableResponse(res, text, {
+      type: "croli_account_banned",
+      vendorCode: "user_has_been_banned",
+      message: ACCOUNT_BANNED_MESSAGE,
+    })
+  }
+  if (!isClientGate(text)) return res
+  return modelUnavailableResponse(res, text, {
+    type: "croli_device_gate",
+    vendorCode: "access_denied",
+    message: CLIENT_GATE_MESSAGE,
+  })
 }
 
 /**
@@ -157,7 +197,7 @@ async function clientGateResponse(res) {
  */
 export async function rewriteRefusal(res) {
   const status = res?.status
-  if (status === 403) return clientGateResponse(res)
+  if (status === 403) return forbiddenResponse(res)
   if (status !== 400 && status !== 422) return res
 
   let text

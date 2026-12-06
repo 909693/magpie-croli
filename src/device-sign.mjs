@@ -45,6 +45,10 @@ export const DEVICE_REGISTER_URL = "https://api.croli.net/relay/api/device/regis
 export const DEVICE_KEY_ENV = "CROLI_DEVICE_KEY"
 export const DEVICE_KEY_FILE_ENV = "CROLI_DEVICE_KEY_FILE"
 export const DEVICE_STORE_ENV = "CROLI_DEVICE_STORE"
+/** 默认优先用「按账号隔离的插件设备」而不是本机官方客户端设备；设 `0` 回到旧行为。 */
+export const PREFER_PLUGIN_DEVICE_ENV = "CROLI_PREFER_PLUGIN_DEVICE"
+/** 设 `1` 时每次解析都作废旧设备、重新注册一把全新的机器身份。 */
+export const FORCE_NEW_DEVICE_ENV = "CROLI_FORCE_NEW_DEVICE"
 export const PLUGIN_DEVICE_STORE_FILE = "croli-plugin-devices.json"
 
 const SECRET_TOOL_LOOKUPS = Object.freeze([
@@ -421,7 +425,9 @@ export function loadOrCreatePluginDevice(uid, {
     pkcs8: identity.pkcs8,
     publicKey,
     deviceId: identity.deviceId,
-    machineHash: sha256hex(Buffer.from(`magpie|${host}|${publicKey}`, "utf8")),
+    // 每把新设备都带一枚随机盐：machineHash 不能被本机名串起来，
+    // 一个账号 = 一台「机器」，多账号才不会在本机维度互相拖累。
+    machineHash: sha256hex(Buffer.from(`magpie|${host}|${publicKey}|${randomBytes(16).toString("hex")}`, "utf8")),
     deviceName: `${host} · Magpie`,
     deviceModel: String(deviceModel || defaultDeviceModel()),
     registered: false,
@@ -651,6 +657,18 @@ function extractJwtSub(token) {
 }
 
 /**
+ * 是否优先使用「按账号隔离的插件设备」。
+ *
+ * 默认 true：官方客户端那台设备的 machineHash 是全机共享的，
+ * 一台机器上换过几个 Croli 账号就会撞 `device_account_limit`（“本机账号过多”）。
+ * 每个账号一把独立插件设备 = 每个账号一台「机器」，互不牵连。
+ * 设 `CROLI_PREFER_PLUGIN_DEVICE=0` 回到「先复用本机官方设备」的旧行为。
+ */
+export function pluginDevicePreferred(env = process.env) {
+  return String(env?.[PREFER_PLUGIN_DEVICE_ENV] ?? "1").trim() !== "0"
+}
+
+/**
  * 解析当前请求可用的设备身份：
  * 1. 调用方显式注入的 identity（含 null）原样返回
  * 2. 显式环境变量（CROLI_DEVICE_KEY / CROLI_DEVICE_KEY_FILE）
@@ -666,8 +684,8 @@ export async function resolveDeviceIdentity(auth, {
   cacheFile,
   storeFile,
   exec,
-  preferPluginDevice = false,
-  forceRegister = false,
+  preferPluginDevice = pluginDevicePreferred(env),
+  forceRegister = String(env?.[FORCE_NEW_DEVICE_ENV] ?? "") === "1",
   timeoutMs = 20_000,
 } = {}) {
   if (identity !== undefined) return identity
@@ -685,7 +703,8 @@ export async function resolveDeviceIdentity(auth, {
       if (pluginDevice) return pluginDevice
     }
 
-    if (!preferPluginDevice) {
+    if (!preferPluginDevice || !(uid && accessToken)) {
+      // 纯 API Key（没有账号 JWT）时无法注册插件设备，只能复用本机官方设备。
       const local = loadDeviceIdentity({ cacheFile, exec, env, platform })
       if (local) return { ...local, source: "local" }
     }

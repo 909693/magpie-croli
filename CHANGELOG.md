@@ -1,5 +1,15 @@
 # 更新记录
 
+## 0.1.14 — 2026-12-06
+
+**默认每个账号一台独立「机器」；账号封禁不再卡死整个供应商**
+
+- **插件设备优先成为默认（`src/device-sign.mjs`、`CROLI_PREFER_PLUGIN_DEVICE`）**：网关的 `machineHash` 是全机共享维度，官方客户端那台设备在一台机器上绑过几个账号就会撞 `device_account_limit`（客户端文案「本机使用免费模型的账号过多」）。`resolveDeviceIdentity()` 现在默认先给账号注册/复用独立的 P-256 插件设备，不再先读本机官方设备；纯 API Key 模式（无 Clerk JWT）仍回落本机设备，不受影响。设 `CROLI_PREFER_PLUGIN_DEVICE=0` 可回到旧顺序。
+- **`machineHash` 加每设备随机盐（`loadOrCreatePluginDevice()`）**：由 `sha256(magpie|<host>|<公钥>)` 改为再拼一段 16 字节随机盐 —— 同一台机器上的多个账号不再共享可被串起来的机器标识，一个账号就是一台「机器」。
+- **`CROLI_FORCE_NEW_DEVICE=1`**：强制作废旧插件设备并重新注册一把全新的机器身份，用来摆脱已经被风控记住的那一台；不设时行为不变。
+- **账号级封禁单独识别并降级（`src/status.mjs`、`isAccountBanned()`、`ACCOUNT_BANNED_MESSAGE`）**：上游 `403 User has been banned` 与设备签名、网关 Key 失效都无关，换设备重签也无效。插件现在把它和「客户端门槛」拆开处理，统一降级为模型级 `404 model_not_found`（`type: croli_account_banned`），让 magpie 的渠道组落到下一个供应商，而不是把整个 croli 供应商判死。
+- 测试：`tests/device-sign.test.mjs` 新增「默认优先插件设备、不发送本机官方设备身份、两账号 machineHash 互不相同」回归用例；补齐 403 封禁降级为 `croli_account_banned` 的断言；`CROLI_PREFER_PLUGIN_DEVICE=0` 下的 403 拒签回退路径继续保留覆盖（`node --test` 464 项全过）。
+
 ## 0.1.13 — 2026-12-06
 
 **支持无桌面 Linux / 容器环境自动注册插件设备与环境变量设备私钥，修复多账号设备拒签**
