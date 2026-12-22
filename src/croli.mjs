@@ -30,7 +30,8 @@ export const CORE_MODEL_IDS = Object.freeze([
   "claude-opus-5.5",
 ])
 
-// context / output / efforts 目前只作文档用途（代码只读 id 与 name）。
+// context / output 目前只作文档用途；efforts 会由 index.mjs 转成模型的 variants，
+// 决定 Magpie 能路由哪些思考档位，未声明的档位会被降级。
 // 新增几项的上游窗口未公布，先按同族口径填写，实测后再订正。
 export const MODEL_SPECS = Object.freeze([
   { id: "DeepSeek-V4.1-Flash", name: "DeepSeek V4.1 Flash", context: 1_048_576, output: 384_000, efforts: ["low", "medium", "high"] },
@@ -38,8 +39,8 @@ export const MODEL_SPECS = Object.freeze([
   { id: "gpt-6.1-sol", name: "GPT-6.1 Sol", context: 1_050_000, output: 128_000, efforts: ["low", "medium", "high"] },
   { id: "gpt-5.6-sol", name: "GPT-5.6 Sol", context: 1_000_000, output: 128_000, efforts: ["low", "medium", "high"] },
   { id: "gpt-5.6-luna", name: "GPT-5.6 Luna", context: 1_000_000, output: 128_000, efforts: ["low", "medium", "high"] },
-  { id: "claude-opus-5.5", name: "Claude Opus 5.5", context: 1_000_000, output: 128_000, efforts: ["low", "medium", "high"] },
-  { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", context: 1_000_000, output: 128_000, efforts: ["low", "medium", "high"] },
+  { id: "claude-opus-5.5", name: "Claude Opus 5.5", context: 1_000_000, output: 128_000, efforts: ["low", "medium", "high", "xhigh", "max"] },
+  { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", context: 1_000_000, output: 128_000, efforts: ["low", "medium", "high", "xhigh", "max"] },
   { id: "grok-4.6", name: "Grok 4.6", context: 500_000, output: 450_000, efforts: ["low", "medium", "high"] },
 ])
 

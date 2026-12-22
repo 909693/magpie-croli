@@ -54,7 +54,7 @@
 | Anthropic | `claude-sonnet-5-5` | 1,000,000 | 128,000 | ✓ / 未测 | 可用 |
 | xAI | `grok-4.6` | 500,000 | 450,000 | ✓ / ✓ | 已下架（不在目录） |
 
-声明 `low / medium / high` 思考档；调用方也可以直接传原生 `reasoning_effort`。试用额度用完后可能消耗 Croli 积分，因此插件不会把这些模型误标成永久免费。
+Claude 模型声明 `low / medium / high / xhigh / max` 思考档，其余模型声明 `low / medium / high`；调用方也可以直接传原生 `reasoning_effort`。试用额度用完后可能消耗 Croli 积分，因此插件不会把这些模型误标成永久免费。
 
 ---
 
